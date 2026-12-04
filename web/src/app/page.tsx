@@ -1,3 +1,4 @@
+import { ExtensionDownload } from "@/components/ExtensionDownload";
 import { LeaderboardApp } from "@/components/LeaderboardApp";
 import { getStorage } from "@/lib/db";
 
@@ -11,5 +12,10 @@ export default async function HomePage() {
     limit: 30,
   });
 
-  return <LeaderboardApp initialData={initialData} />;
+  return (
+    <LeaderboardApp
+      initialData={initialData}
+      installGuide={<ExtensionDownload />}
+    />
+  );
 }

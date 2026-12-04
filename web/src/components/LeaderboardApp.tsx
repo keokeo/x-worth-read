@@ -10,8 +10,11 @@ type SortOption = "score" | "latest" | "bookmarks";
 
 export function LeaderboardApp({
   initialData,
+  installGuide,
 }: {
   initialData: LeaderboardResponse;
+  /** 服务端渲染的插件下载区块（见 ExtensionDownload），作为插槽传入 */
+  installGuide?: React.ReactNode;
 }) {
   const [data, setData] = useState<LeaderboardResponse>(initialData);
   const [view, setView] = useState<ViewFilter>("all");
@@ -125,7 +128,7 @@ export function LeaderboardApp({
               href="#install-guide"
               className="rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-bold text-[#0F172A] transition hover:bg-[#F8FAFC]"
             >
-              安装 Chrome 插件
+              安装插件
             </a>
             <a
               href="https://x.com/KeoKeoZ"
@@ -212,6 +215,9 @@ export function LeaderboardApp({
             </div>
           )}
         </section>
+
+        {/* Extension Download & Install Guide (#install-guide) */}
+        {installGuide}
 
         {/* Leaderboard Filter Bar */}
         <section className="mb-5 flex flex-col gap-3">
@@ -327,42 +333,6 @@ export function LeaderboardApp({
             ))}
           </section>
         )}
-
-        {/* Extension Install Guide & Footer */}
-        <section
-          id="install-guide"
-          className="mt-9 rounded-2xl border-[1.5px] border-[#DDE5EE] bg-white p-5 shadow-[0_4px_14px_rgba(15,23,42,0.03)]"
-        >
-          <div className="flex flex-col justify-between gap-4 md:flex-row md:items-center">
-            <div>
-              <h2 className="text-sm font-extrabold text-[#0F172A]">
-                安装 Chrome / Ego Browser 伴侣插件（零风控架构）
-              </h2>
-              <p className="mt-1 text-xs leading-relaxed text-[#526071]">
-                插件绝不主动爬 X、不碰 X Cookie。刷信息流时自动秒出已缓存 S/A/B/C 等级，一键展开 120 字 Shadow DOM 避雷卡并复制高颜值 PNG 图卡。
-              </p>
-              <div className="mt-2.5 flex flex-wrap gap-2 text-[11.5px] font-semibold text-[#334155]">
-                <span className="rounded-lg bg-[#F1F5F9] px-2.5 py-1">
-                  1. 打开 chrome://extensions 开启开发者模式
-                </span>
-                <span className="rounded-lg bg-[#F1F5F9] px-2.5 py-1">
-                  2. 点击「加载已解压的扩展程序」选择 extension/dist/
-                </span>
-                <span className="rounded-lg bg-[#F1F5F9] px-2.5 py-1">
-                  3. 刷 x.com 长文点击「避雷评级」即可秒看结果
-                </span>
-              </div>
-            </div>
-            <a
-              href="https://x.com/KeoKeoZ"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="shrink-0 self-start rounded-xl bg-[#0F172A] px-4 py-2.5 text-xs font-bold text-white transition hover:bg-[#1E293B] md:self-center"
-            >
-              关注作者 @KeoKeoZ 获取更新 ↗
-            </a>
-          </div>
-        </section>
       </main>
 
       <footer className="border-t border-[#DCE3EC] bg-white py-4">
