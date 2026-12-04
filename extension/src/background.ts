@@ -224,16 +224,42 @@ export async function syncActionBadge(items: QueueItem[]): Promise<void> {
   }
 }
 
-async function readQueueState(): Promise<QueueStoreState> {
+async function readQueueStateWithMeta(): Promise<{
+  state: QueueStoreState;
+  hadLegacyOrInvalidItems: boolean;
+}> {
   if (typeof chrome === "undefined" || !chrome.storage?.local) {
-    return { items: [], dismissedIds: [] };
+    return {
+      state: { items: [], dismissedIds: [] },
+      hadLegacyOrInvalidItems: false,
+    };
   }
   try {
     const data = await chrome.storage.local.get(QUEUE_STORAGE_KEY);
-    return sanitizeStoredQueueState(data[QUEUE_STORAGE_KEY]);
+    const raw = data[QUEUE_STORAGE_KEY];
+    const sanitized = sanitizeStoredQueueState(raw);
+    const rawItemCount =
+      raw &&
+      typeof raw === "object" &&
+      !Array.isArray(raw) &&
+      Array.isArray((raw as { items?: unknown }).items)
+        ? (raw as { items: unknown[] }).items.length
+        : 0;
+    return {
+      state: sanitized,
+      hadLegacyOrInvalidItems: rawItemCount !== sanitized.items.length,
+    };
   } catch {
-    return { items: [], dismissedIds: [] };
+    return {
+      state: { items: [], dismissedIds: [] },
+      hadLegacyOrInvalidItems: false,
+    };
   }
+}
+
+async function readQueueState(): Promise<QueueStoreState> {
+  const { state } = await readQueueStateWithMeta();
+  return state;
 }
 
 async function writeQueueState(state: QueueStoreState): Promise<void> {
@@ -242,7 +268,17 @@ async function writeQueueState(state: QueueStoreState): Promise<void> {
 }
 
 export async function refreshActionBadgeFromStorage(): Promise<void> {
-  const state = await withQueueLock(async () => readQueueState());
+  const state = await withQueueLock(async () => {
+    const { state: current, hadLegacyOrInvalidItems } = await readQueueStateWithMeta();
+    if (hadLegacyOrInvalidItems) {
+      try {
+        await writeQueueState(current);
+      } catch {
+        // Ignore storage write failure during opportunistic legacy queue cleanup
+      }
+    }
+    return current;
+  });
   await syncActionBadge(state.items);
 }
 
@@ -365,8 +401,8 @@ export async function handleEnqueueFeedArticles(
 
 export async function handleGetQueue(): Promise<RuntimeResponse> {
   return withQueueLock(async () => {
-    const state = await readQueueState();
-    let changed = false;
+    const { state, hadLegacyOrInvalidItems } = await readQueueStateWithMeta();
+    let changed = hadLegacyOrInvalidItems;
     const syncedItems = state.items.map((item) => {
       if (item.status === "rated") return item;
       const cached = getFromMemoryCache(item.tweetId);

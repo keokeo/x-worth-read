@@ -932,9 +932,12 @@ describe("Security validation for queue inputs, stored items, and zero innerHTML
       })
     ).toBeNull();
 
-    // Reject invalid kind, script payload in handle, oversized strings, bad counts, extra keys
+    // Reject invalid kind (including legacy "long_post"), script payload in handle, oversized strings, bad counts, extra keys
     expect(
       sanitizeFeedArticleCandidate({ ...valid, kind: "video" })
+    ).toBeNull();
+    expect(
+      sanitizeFeedArticleCandidate({ ...valid, kind: "long_post" })
     ).toBeNull();
     expect(
       sanitizeFeedArticleCandidate({
@@ -980,15 +983,24 @@ describe("Security validation for queue inputs, stored items, and zero innerHTML
       })
     ).toBeNull();
 
-    // sanitizeStoredQueueState drops corrupted items and invalid dismissedIds cleanly
+    // sanitizeStoredQueueState drops corrupted items, legacy long_post entries, and invalid dismissedIds cleanly
     const cleanedState = sanitizeStoredQueueState({
       items: [
         { ...valid, discoveredAt: "2026-12-03T01:00:00.000Z", status: "pending" },
+        {
+          ...valid,
+          tweetId: makeTweetId(77),
+          url: `https://x.com/i/web/status/${makeTweetId(77)}`,
+          kind: "long_post",
+          discoveredAt: "2026-12-03T01:05:00.000Z",
+          status: "pending",
+        },
         { ...valid, tweetId: "invalid", discoveredAt: "2026-12-03T01:00:00.000Z", status: "pending" },
       ],
       dismissedIds: [makeTweetId(10), "not-an-id", 12345],
     });
     expect(cleanedState.items.length).toBe(1);
+    expect(cleanedState.items[0]?.tweetId).toBe(valid.tweetId);
     expect(cleanedState.dismissedIds).toEqual([makeTweetId(10)]);
 
     // Runtime request validation for new queue messages
@@ -1009,6 +1021,58 @@ describe("Security validation for queue inputs, stored items, and zero innerHTML
         manual: "yes",
       })
     ).toBeNull();
+  });
+
+  it("gracefully ignores and cleans legacy kind:'long_post' entries already stored in chrome.storage.local", async () => {
+    const originalChrome = (globalThis as { chrome?: unknown }).chrome;
+    const validArticle = makeCandidate(41);
+    const legacyLongPostId = makeTweetId(42);
+    const { chromeMock, localStore } = createMockChrome(
+      {},
+      {
+        [QUEUE_STORAGE_KEY]: {
+          items: [
+            {
+              ...validArticle,
+              discoveredAt: "2026-12-03T01:00:00.000Z",
+              status: "pending",
+            },
+            {
+              tweetId: legacyLongPostId,
+              kind: "long_post",
+              authorName: "Legacy Long Post Author",
+              authorHandle: "legacy_lp",
+              titleOrExcerpt: "旧版收录的蓝V长帖",
+              likes: 120,
+              bookmarks: 240,
+              url: `https://x.com/i/web/status/${legacyLongPostId}`,
+              discoveredAt: "2026-12-03T02:00:00.000Z",
+              status: "pending",
+            },
+          ],
+          dismissedIds: [],
+        },
+      }
+    );
+    (globalThis as { chrome?: unknown }).chrome = chromeMock;
+
+    try {
+      const res = await handleRuntimeMessage({ type: "GET_QUEUE" });
+      expect(res.ok).toBe(true);
+      if (res.ok && "items" in res) {
+        expect(res.items.map((i) => i.tweetId)).toEqual([validArticle.tweetId]);
+        expect(res.summary).toEqual({ total: 1, pending: 1, rated: 0 });
+      }
+      // Persisted storage is cleaned so legacy long_post entries are removed
+      const stored = localStore.get(QUEUE_STORAGE_KEY) as { items: QueueItem[] };
+      expect(stored.items.map((i) => i.tweetId)).toEqual([validArticle.tweetId]);
+    } finally {
+      if (originalChrome === undefined) {
+        delete (globalThis as { chrome?: unknown }).chrome;
+      } else {
+        (globalThis as { chrome?: unknown }).chrome = originalChrome;
+      }
+    }
   });
 
   it("serializes concurrent queue storage mutations without lost updates", async () => {
@@ -1748,6 +1812,184 @@ describe("Security validation for queue inputs, stored items, and zero innerHTML
       expect(
         (batchAfterClear[0]?.[0] as unknown as { tweetIds: string[] }).tweetIds
       ).toEqual([idCleared]);
+    } finally {
+      vi.useRealTimers();
+      clearContentStateForTests();
+      if (originalDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document?: unknown }).document = originalDocument;
+      }
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+      if (originalChrome === undefined) {
+        delete (globalThis as { chrome?: unknown }).chrome;
+      } else {
+        (globalThis as { chrome?: unknown }).chrome = originalChrome;
+      }
+    }
+  });
+
+  it("scanFeed mounts bars, auto-collects, and queries batch cache ONLY for primary X Articles (skips Blue-V long posts and quote-tweets of articles)", async () => {
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const originalChrome = (globalThis as { chrome?: unknown }).chrome;
+    vi.useFakeTimers();
+
+    try {
+      const { FakeNode } = createStrictFakeDom();
+      (globalThis as { window?: unknown }).window = {
+        innerWidth: 1280,
+        innerHeight: 800,
+      };
+      const sendMessageMock = vi.fn(
+        (req: { type: string }, cb: (res: RuntimeResponse) => void) => {
+          if (req.type === "GET_SETTINGS") {
+            cb({
+              ok: true,
+              settings: {
+                apiBaseUrl: "https://x-worth-read.vercel.app",
+                followedTags: [],
+                blockedTags: [],
+                autoCollectFromFeed: true,
+                hasByokKey: false,
+              },
+            });
+            return;
+          }
+          if (req.type === "BATCH_RATINGS") {
+            cb({ ok: true, ratings: {} });
+            return;
+          }
+          cb({
+            ok: true,
+            items: [],
+            summary: { total: 1, pending: 1, rated: 0 },
+            addedCount: 1,
+          });
+        }
+      );
+      (globalThis as { chrome?: unknown }).chrome = {
+        runtime: {
+          lastError: undefined,
+          sendMessage: sendMessageMock,
+        },
+      };
+
+      const attachParent = (parent: InstanceType<typeof FakeNode>, child: InstanceType<typeof FakeNode>) => {
+        parent.appendChild(child);
+        (child as unknown as { parentElement: unknown }).parentElement = parent;
+      };
+
+      const makeFeedNode = (
+        tweetId: string,
+        mode: "article" | "long_post" | "quote_article"
+      ) => {
+        const articleEl = new FakeNode("article");
+        const timeNode = new FakeNode("time");
+        timeNode.textContent = "1h";
+        const statusAnchor = new FakeNode("a");
+        statusAnchor.setAttribute("href", `/user/status/${tweetId}`);
+        attachParent(statusAnchor, timeNode);
+        attachParent(articleEl, statusAnchor);
+
+        const coverNode = new FakeNode("div");
+        coverNode.setAttribute("data-testid", "article-cover");
+        const titleNode = new FakeNode("div");
+        titleNode.setAttribute("data-testid", "article-title");
+        titleNode.textContent = `Title ${tweetId}`;
+        const showMoreNode = new FakeNode("div");
+        showMoreNode.setAttribute("data-testid", "tweet-text-show-more-link");
+        showMoreNode.textContent = "Show more";
+        const longTextNode = new FakeNode("div");
+        longTextNode.setAttribute("data-testid", "tweetText");
+        longTextNode.textContent = "蓝V长贴测试文本。".repeat(80);
+
+        if (mode === "article") {
+          attachParent(articleEl, coverNode);
+          attachParent(articleEl, titleNode);
+        } else if (mode === "long_post") {
+          attachParent(articleEl, showMoreNode);
+          attachParent(articleEl, longTextNode);
+        } else {
+          const quoteBox = new FakeNode("div");
+          quoteBox.setAttribute("data-testid", "quoteTweet");
+          attachParent(quoteBox, coverNode);
+          attachParent(quoteBox, titleNode);
+          attachParent(articleEl, longTextNode);
+          attachParent(articleEl, quoteBox);
+        }
+
+        const qsa = (sel: string) => {
+          if (sel === "time") return [timeNode];
+          if (sel.includes("article-cover")) {
+            return mode === "long_post" ? [] : [coverNode];
+          }
+          if (sel === '[data-testid="article-title"]') {
+            return mode === "long_post" ? [] : [titleNode];
+          }
+          if (sel === '[data-testid="tweetText"]') {
+            return mode === "article" ? [] : [longTextNode];
+          }
+          return [];
+        };
+        (articleEl as unknown as { querySelectorAll: (s: string) => unknown[] }).querySelectorAll = qsa;
+        (articleEl as unknown as { querySelector: (s: string) => unknown }).querySelector = (s: string) =>
+          qsa(s)[0] ?? null;
+        (articleEl as unknown as { getBoundingClientRect: () => Record<string, number> }).getBoundingClientRect = () => ({
+          top: 100,
+          bottom: 400,
+          left: 0,
+          right: 600,
+          width: 600,
+          height: 300,
+        });
+        return articleEl;
+      };
+
+      const idArticle = makeTweetId(501);
+      const idLongPost = makeTweetId(502);
+      const idQuoteArticle = makeTweetId(503);
+      const artEl = makeFeedNode(idArticle, "article");
+      const longPostEl = makeFeedNode(idLongPost, "long_post");
+      const quoteArtEl = makeFeedNode(idQuoteArticle, "quote_article");
+
+      (
+        (globalThis as unknown as { document?: Record<string, unknown> })
+          .document!
+      ).querySelectorAll = (sel: string) =>
+        sel === "article" ? [artEl, longPostEl, quoteArtEl] : [];
+
+      setContentSettingsForTests({ autoCollectFromFeed: true, hasByokKey: false });
+      scanFeed();
+      await vi.advanceTimersByTimeAsync(600);
+
+      // Bar mounted ONLY on real X Article
+      expect(artEl.getAttribute("data-x-worthread-id")).toBe(idArticle);
+      expect(longPostEl.getAttribute("data-x-worthread-id")).toBeNull();
+      expect(quoteArtEl.getAttribute("data-x-worthread-id")).toBeNull();
+
+      // Auto-collect and batch lookup contain ONLY the real X Article
+      const enqueueCalls = sendMessageMock.mock.calls.filter(
+        (c) => (c[0] as { type: string }).type === "ENQUEUE_FEED_ARTICLES"
+      );
+      expect(enqueueCalls.length).toBe(1);
+      expect(
+        (enqueueCalls[0]?.[0] as unknown as { items: Array<{ tweetId: string }> }).items.map(
+          (i) => i.tweetId
+        )
+      ).toEqual([idArticle]);
+
+      const batchCalls = sendMessageMock.mock.calls.filter(
+        (c) => (c[0] as { type: string }).type === "BATCH_RATINGS"
+      );
+      expect(batchCalls.length).toBe(1);
+      expect(
+        (batchCalls[0]?.[0] as unknown as { tweetIds: string[] }).tweetIds
+      ).toEqual([idArticle]);
     } finally {
       vi.useRealTimers();
       clearContentStateForTests();

@@ -353,7 +353,7 @@ export function showFloatingRatingCard(
     createEl(
       "div",
       "sub",
-      `预计精读约 ${rating.estimated_read_mins} 分钟 · ${rating.is_article ? "X Article" : "蓝V长帖"}`
+      `预计精读约 ${rating.estimated_read_mins} 分钟 · X Article 长文`
     )
   );
   badgeWrap.appendChild(titleGroup);

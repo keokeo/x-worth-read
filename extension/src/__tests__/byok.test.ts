@@ -463,8 +463,13 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
           status: 200,
           json: async () => ({
             tweet: {
-              text: "这是一篇超过两百八十字的蓝V长帖正文内容。".repeat(25),
               author: { name: "A", screen_name: "a" },
+              article: {
+                title: "BYOK Error Redaction Test Article",
+                content: {
+                  blocks: [{ text: "这是一篇用于测试 BYOK 脱敏与错误处理的 X Article 正文内容。".repeat(10) }],
+                },
+              },
             },
           }),
         } as unknown as Response;
@@ -493,8 +498,13 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
           status: 200,
           json: async () => ({
             tweet: {
-              text: "这是一篇超过两百八十字的蓝V长帖正文内容。".repeat(25),
               author: { name: "A", screen_name: "a" },
+              article: {
+                title: "BYOK Error Redaction Test Article",
+                content: {
+                  blocks: [{ text: "这是一篇用于测试 BYOK 脱敏与错误处理的 X Article 正文内容。".repeat(10) }],
+                },
+              },
             },
           }),
         } as unknown as Response;
@@ -578,8 +588,7 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     expect(calledUrl).toBe("https://x-worth-read.vercel.app/api/rate");
   });
 
-  it("rejects short non-article tweets with NOT_LONG_FORM in BYOK mode without calling Gemini or TwitterAPI.io", async () => {
-    const tweetId = "2126661354790785300";
+  it("rejects short tweets, Blue-V long posts, and quote-tweets of articles with NOT_LONG_FORM in BYOK mode without calling Gemini or TwitterAPI.io", async () => {
     const { chromeMock } = createMockChrome(
       {},
       {
@@ -592,28 +601,66 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     );
     (globalThis as { chrome?: unknown }).chrome = chromeMock;
 
-    const calledUrls: string[] = [];
-    const shortFetch = vi.fn(async (url: RequestInfo | URL) => {
-      calledUrls.push(String(url));
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          tweet: {
-            text: "这是一条不足 280 字的短帖。",
-            author: { name: "Short", screen_name: "short_user" },
+    const nonArticleCases: Array<{
+      label: string;
+      tweetId: string;
+      tweet: Record<string, unknown>;
+    }> = [
+      {
+        label: "short tweet",
+        tweetId: "2126661354790785300",
+        tweet: {
+          text: "这是一条普通短帖。",
+          author: { name: "Short", screen_name: "short_user" },
+        },
+      },
+      {
+        label: "Blue-V long post (>500 chars without article)",
+        tweetId: "2126661354790785301",
+        tweet: {
+          text: "这是一篇超过五百字的蓝V长贴正文内容，包含详细复盘与数据。".repeat(30),
+          author: { name: "LongPost", screen_name: "long_post_user" },
+        },
+      },
+      {
+        label: "normal tweet quoting an X Article via tweet.quote",
+        tweetId: "2126661354790785302",
+        tweet: {
+          text: "强烈推荐大家看看下面这篇 X Article 长文！",
+          author: { name: "Quoter", screen_name: "quoter_user" },
+          quote: {
+            article: {
+              title: "Quoted X Article",
+              content: { blocks: [{ text: "被引用长文正文".repeat(30) }] },
+            },
           },
-        }),
-      } as unknown as Response;
-    });
+        },
+      },
+    ];
 
-    const res = await handleRateTweet(tweetId, shortFetch as typeof fetch);
-    expect(res.ok).toBe(false);
-    if (!res.ok) {
-      expect(res.error).toBe("NOT_LONG_FORM");
-      expect(res.status).toBe(422);
+    for (const c of nonArticleCases) {
+      const calledUrls: string[] = [];
+      const mockFetch = vi.fn(async (url: RequestInfo | URL) => {
+        calledUrls.push(String(url));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ tweet: c.tweet }),
+        } as unknown as Response;
+      });
+
+      const res = await handleRateTweet(c.tweetId, mockFetch as typeof fetch);
+      expect(res.ok, c.label).toBe(false);
+      if (!res.ok) {
+        expect(res.error, c.label).toBe("NOT_LONG_FORM");
+        expect(res.status, c.label).toBe(422);
+        expect(res.message, c.label).toContain("X Article");
+      }
+      // Strictly 0 calls to TwitterAPI.io and 0 calls to Gemini
+      expect(calledUrls, c.label).toEqual([
+        `https://api.fxtwitter.com/i/status/${c.tweetId}`,
+      ]);
     }
-    expect(calledUrls).toEqual([`https://api.fxtwitter.com/i/status/${tweetId}`]);
   });
 
   it("BLOCK-1: locks chrome.storage.local to TRUSTED_CONTEXTS on initBackgroundListeners, onInstalled, and onStartup", async () => {
@@ -899,8 +946,13 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
           status: 200,
           json: async () => ({
             tweet: {
-              text: "这是一篇超过两百八十字的实测长帖内容。".repeat(25),
               author: { name: "Tester", screen_name: "tester" },
+              article: {
+                title: "Strict Parse Test Article",
+                content: {
+                  blocks: [{ text: "这是一篇用于测试模型严格校验的 X Article 正文内容。".repeat(10) }],
+                },
+              },
             },
           }),
         } as unknown as Response;

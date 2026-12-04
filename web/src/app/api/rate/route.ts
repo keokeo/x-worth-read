@@ -32,7 +32,7 @@ export const maxDuration = 60;
 const FIXED_ERROR_MESSAGES = {
   INVALID_JSON: "请求体必须是合法 JSON",
   INVALID_INPUT: "请提供有效的 x.com 或 twitter.com 帖子链接或 Tweet ID",
-  NOT_LONG_FORM: "该帖正文不足 280 字且非 X Article 长文，无需消耗避雷评级额度",
+  NOT_LONG_FORM: "仅支持 X 长文（X Article），普通推文与长贴不参与避雷评级",
   TWEET_NOT_FOUND: "未找到该 X 帖子，可能已删除或为私密账号内容",
   UPSTREAM_FETCH_ERROR: "抓取 X 原文失败，请稍后重试",
   MODEL_UNAVAILABLE: "评分引擎当前繁忙或暂不可用，请稍后重试",

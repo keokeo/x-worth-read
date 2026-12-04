@@ -56,7 +56,7 @@ export function LeaderboardApp({
     e.preventDefault();
     const trimmed = inputUrl.trim();
     if (!trimmed) {
-      setRateError("请先粘贴 X Article 或长帖链接（或纯数字 Tweet ID）");
+      setRateError("请先粘贴 X 长文（X Article）链接或纯数字 Tweet ID");
       return;
     }
 
@@ -147,7 +147,7 @@ export function LeaderboardApp({
                 贴任意 X 长文链接，立刻测值不值得读
               </h2>
               <p className="text-xs text-[#64748B]">
-                支持 X Article 与 280 字以上蓝 V 长帖；已缓存文章无限次秒回，新评免费 5 篇/天
+                仅支持 X 长文（X Article），普通推文与长贴不参与评级；已缓存文章无限次秒回，新评免费 5 篇/天
               </p>
             </div>
             <div className="flex items-center gap-2 text-xs font-semibold text-[#475569]">
@@ -171,7 +171,7 @@ export function LeaderboardApp({
               type="text"
               value={inputUrl}
               onChange={(e) => setInputUrl(e.target.value)}
-              placeholder="粘贴 https://x.com/xxx/status/2126661354790785099 或纯数字 Tweet ID..."
+              placeholder="粘贴 X 长文链接 https://x.com/xxx/status/... 或纯数字 Tweet ID..."
               className="flex-1 rounded-xl border-[1.5px] border-[#CBD5E1] bg-[#F8FAFC] px-4 py-2.5 text-sm text-[#0F172A] placeholder-[#94A3B8] outline-none transition focus:border-[#2563EB] focus:bg-white"
             />
             <button
@@ -316,7 +316,7 @@ export function LeaderboardApp({
               当前筛选条件下暂无已评长文
             </div>
             <p className="mt-1.5 text-xs text-[#64748B]">
-              可在上方粘贴任意 X Article 或长帖链接触发首次评级，结果将自动收录到榜单中。
+              可在上方粘贴任意 X 长文（X Article）链接触发首次评级，结果将自动收录到榜单中。
             </p>
           </div>
         ) : (

@@ -257,7 +257,8 @@ describe("Extension DOM utilities", () => {
     );
   });
 
-  it("detects X Articles, Blue-V long posts, and ignores normal short tweets", () => {
+  it("detects only primary X Articles (feed cards & reading views) and ignores Blue-V long posts, quote-tweets of articles, and normal tweets", () => {
+    // 1. Reading view / rich text view
     const xArticle = el("article", {}, "", [
       el("a", { href: "/alice/status/2126661354790785001" }, "", [
         el("time", {}, "1h"),
@@ -270,6 +271,7 @@ describe("Extension DOM utilities", () => {
       tweetId: "2126661354790785001",
     });
 
+    // 2. X Article link (/article/, /articles/, /i/article)
     const articleLink = el("article", {}, "", [
       el("a", { href: "/bob/status/2126661354790785002" }, "", [
         el("time", {}, "2h"),
@@ -282,30 +284,161 @@ describe("Extension DOM utilities", () => {
       tweetId: "2126661354790785002",
     });
 
-    const showMorePost = el("article", {}, "", [
+    const articlesPluralLink = el("article", {}, "", [
+      el("a", { href: "/bob/status/2126661354790785012" }, "", [
+        el("time", {}, "2h"),
+      ]),
+      el("a", { href: "/bob/articles/2126661354790785012" }, "Read article"),
+    ]);
+    expect(detectLongFormArticleNode(articlesPluralLink as unknown as Element)).toEqual({
+      isCandidate: true,
+      kind: "article",
+      tweetId: "2126661354790785012",
+    });
+
+    // 3. Primary X Article clickable card wrapped in <div role="link"> (NOT a quote tweet)
+    const clickableCardArticle = el("article", {}, "", [
+      el("div", { "data-testid": "User-Name" }, "", [
+        el("span", {}, "Primary Author"),
+        el("span", {}, "@primary_author"),
+      ]),
+      el("a", { href: "/primary_author/status/2126661354790785013" }, "", [
+        el("time", {}, "1h"),
+      ]),
+      el("div", { role: "link", tabindex: "0" }, "", [
+        el("div", { "data-testid": "article-cover" }),
+        el("div", { "data-testid": "article-title" }, "Primary Clickable X Article"),
+      ]),
+    ]);
+    expect(
+      detectLongFormArticleNode(clickableCardArticle as unknown as Element)
+    ).toEqual({
+      isCandidate: true,
+      kind: "article",
+      tweetId: "2126661354790785013",
+    });
+
+    // 4. Blue-V long posts (Show more / 显示更多 / >=280 chars) MUST be rejected
+    const showMoreZhPost = el("article", {}, "", [
       el("a", { href: "/carol/status/2126661354790785003" }, "", [
         el("time", {}, "3h"),
       ]),
       el("span", {}, "显示更多"),
     ]);
-    expect(detectLongFormArticleNode(showMorePost as unknown as Element)).toEqual({
-      isCandidate: true,
-      kind: "long_post",
-      tweetId: "2126661354790785003",
+    expect(detectLongFormArticleNode(showMoreZhPost as unknown as Element)).toEqual({
+      isCandidate: false,
+      kind: null,
+      tweetId: null,
+    });
+
+    const showMoreTestIdPost = el("article", {}, "", [
+      el("a", { href: "/carol/status/2126661354790785014" }, "", [
+        el("time", {}, "3h"),
+      ]),
+      el("div", { "data-testid": "tweet-text-show-more-link" }, "Show more"),
+    ]);
+    expect(detectLongFormArticleNode(showMoreTestIdPost as unknown as Element)).toEqual({
+      isCandidate: false,
+      kind: null,
+      tweetId: null,
     });
 
     const longBodyPost = el("article", {}, "", [
       el("a", { href: "/dave/status/2126661354790785004" }, "", [
         el("time", {}, "4h"),
       ]),
-      el("div", { "data-testid": "tweetText" }, "测".repeat(285)),
+      el("div", { "data-testid": "tweetText" }, "测".repeat(600)),
     ]);
     expect(detectLongFormArticleNode(longBodyPost as unknown as Element)).toEqual({
-      isCandidate: true,
-      kind: "long_post",
-      tweetId: "2126661354790785004",
+      isCandidate: false,
+      kind: null,
+      tweetId: null,
     });
 
+    // 5. Normal tweet or long post QUOTING an X Article MUST NOT be treated as an X Article
+    const quoteTweetWithTestId = el("article", {}, "", [
+      el("a", { href: "/quoter/status/2126661354790785015" }, "", [
+        el("time", {}, "10m"),
+      ]),
+      el("div", { "data-testid": "tweetText" }, "这篇长文写得太好了，强烈推荐！"),
+      el("div", { "data-testid": "quoteTweet" }, "", [
+        el("div", { "data-testid": "article-cover" }),
+        el("div", { "data-testid": "article-title" }, "被引用长文标题"),
+      ]),
+    ]);
+    expect(detectLongFormArticleNode(quoteTweetWithTestId as unknown as Element)).toEqual({
+      isCandidate: false,
+      kind: null,
+      tweetId: null,
+    });
+
+    const quoteTweetRoleLink = el("article", {}, "", [
+      el("a", { href: "/quoter2/status/2126661354790785016" }, "", [
+        el("time", {}, "12m"),
+      ]),
+      el("div", { "data-testid": "tweetText" }, "转评一下这篇 X Article。".repeat(30)),
+      el("div", { role: "link", tabindex: "0" }, "", [
+        el("div", { "data-testid": "User-Name" }, "", [
+          el("span", {}, "Original Author"),
+          el("span", {}, "@orig_author"),
+        ]),
+        el("time", {}, "2h"),
+        el("div", { "data-testid": "article-cover" }),
+        el("div", { "data-testid": "twitter-article-title" }, "被引用长文"),
+      ]),
+    ]);
+    expect(detectLongFormArticleNode(quoteTweetRoleLink as unknown as Element)).toEqual({
+      isCandidate: false,
+      kind: null,
+      tweetId: null,
+    });
+
+    const nestedArticleQuote = el("article", {}, "", [
+      el("a", { href: "/quoter3/status/2126661354790785017" }, "", [
+        el("time", {}, "15m"),
+      ]),
+      el("article", {}, "", [
+        el("div", { "data-testid": "twitterArticleReadView" }, "Quoted read view"),
+      ]),
+    ]);
+    expect(detectLongFormArticleNode(nestedArticleQuote as unknown as Element)).toEqual({
+      isCandidate: false,
+      kind: null,
+      tweetId: null,
+    });
+
+    // 6. Normal tweet pasting an article link inside tweetText or external blog /article/ link MUST NOT qualify
+    const tweetWithArticleLinkInText = el("article", {}, "", [
+      el("a", { href: "/sharer/status/2126661354790785018" }, "", [
+        el("time", {}, "5m"),
+      ]),
+      el("div", { "data-testid": "tweetText" }, "推荐阅读 ", [
+        el("a", { href: "https://x.com/other/article/9999999999999999999" }, "x.com/other/article/..."),
+      ]),
+    ]);
+    expect(
+      detectLongFormArticleNode(tweetWithArticleLinkInText as unknown as Element)
+    ).toEqual({
+      isCandidate: false,
+      kind: null,
+      tweetId: null,
+    });
+
+    const tweetWithExternalBlogLink = el("article", {}, "", [
+      el("a", { href: "/blogger/status/2126661354790785019" }, "", [
+        el("time", {}, "5m"),
+      ]),
+      el("a", { href: "https://medium.com/article/my-post" }, "External blog card"),
+    ]);
+    expect(
+      detectLongFormArticleNode(tweetWithExternalBlogLink as unknown as Element)
+    ).toEqual({
+      isCandidate: false,
+      kind: null,
+      tweetId: null,
+    });
+
+    // 7. Short normal tweet
     const shortTweet = el("article", {}, "", [
       el("a", { href: "/eve/status/2126661354790785005" }, "", [
         el("time", {}, "5m"),
@@ -315,11 +448,11 @@ describe("Extension DOM utilities", () => {
     expect(detectLongFormArticleNode(shortTweet as unknown as Element)).toEqual({
       isCandidate: false,
       kind: null,
-      tweetId: "2126661354790785005",
+      tweetId: null,
     });
   });
 
-  it("extracts local DOM metadata cleanly with canonical x.com URL and engagement metrics", () => {
+  it("extracts local DOM metadata cleanly for primary X Articles, skipping quoted article titles & rejecting long posts", () => {
     const articleNode = el("article", {}, "", [
       el("div", { "data-testid": "User-Name" }, "", [
         el("span", {}, "KeoKeo"),
@@ -331,6 +464,9 @@ describe("Extension DOM utilities", () => {
         "",
         [el("time", {}, "3h")]
       ),
+      el("div", { "data-testid": "quoteTweet" }, "", [
+        el("div", { "data-testid": "article-title" }, "被引用长文标题不应劫持主帖"),
+      ]),
       el("div", { "data-testid": "card.wrapper" }, "", [
         el("div", { "data-testid": "article-cover" }),
         el(
@@ -361,7 +497,7 @@ describe("Extension DOM utilities", () => {
       url: "https://x.com/i/web/status/2126661354790785099",
     });
 
-    // Long post truncates excerpt to <= 90 chars and falls back to handle from href
+    // Blue-V long post with Show more MUST NOT extract as a feed article candidate
     const longPostNode = el("article", {}, "", [
       el("a", { href: "/indie_dev/status/2126661354790785100" }, "", [
         el("time", {}, "1h"),
@@ -376,15 +512,7 @@ describe("Extension DOM utilities", () => {
       el("button", { "data-testid": "bookmark" }, "700"),
     ]);
 
-    const postMeta = extractFeedArticleMeta(longPostNode as unknown as Element);
-    expect(postMeta).not.toBeNull();
-    expect(postMeta?.kind).toBe("long_post");
-    expect(postMeta?.authorHandle).toBe("indie_dev");
-    expect(postMeta?.titleOrExcerpt.length).toBeLessThanOrEqual(90);
-    expect(postMeta?.titleOrExcerpt.endsWith("…")).toBe(true);
-    expect(postMeta?.likes).toBe(350);
-    expect(postMeta?.bookmarks).toBe(700);
-    expect(postMeta?.url).toBe("https://x.com/i/web/status/2126661354790785100");
+    expect(extractFeedArticleMeta(longPostNode as unknown as Element)).toBeNull();
 
     const metrics = readVisibleDomMetrics(longPostNode as unknown as Element);
     expect(metrics.bookmarkToLikeRatio).toBe(2);
@@ -580,11 +708,14 @@ describe("BLOCK-2: isElementVisibleInViewport & visible-only text extraction", (
     expect(visibleText).not.toContain("window.secret");
     expect(visibleText).not.toContain("placeholder");
 
-    // Hidden 300-char placeholder must NOT make a short tweet qualify as a long_post
+    // Hidden article-cover must NOT make a normal tweet qualify as an X Article
+    const hiddenCover = el("div", { "data-testid": "article-cover" });
+    computedMap.set(hiddenCover, { display: "none" });
     const shortWithHiddenFiller = el("article", {}, "", [
       el("a", { href: "/alice/status/2126661354790785555" }, "", [
         el("time", {}, "5m"),
       ]),
+      hiddenCover,
       el("div", { "data-testid": "tweetText" }, "这是一条短帖", [
         el("span", { "aria-hidden": "true" }, "隐藏占位文本".repeat(80)),
       ]),
@@ -594,7 +725,7 @@ describe("BLOCK-2: isElementVisibleInViewport & visible-only text extraction", (
     ).toEqual({
       isCandidate: false,
       kind: null,
-      tweetId: "2126661354790785555",
+      tweetId: null,
     });
 
     // Hidden article-title is skipped in favor of visible title

@@ -284,6 +284,7 @@ const LEGACY_FABRICATED_TEXTS = new Set([
  * Rejects degenerate default C/0 ratings and legacy fabricated placeholder text.
  */
 export function isPersistableRating(record: {
+  is_article?: unknown;
   grade?: unknown;
   total_score?: unknown;
   breakdown?: unknown;
@@ -293,6 +294,7 @@ export function isPersistableRating(record: {
   unique_value?: unknown;
 }): boolean {
   if (!record || typeof record !== "object") return false;
+  if (record.is_article !== true) return false;
   if (typeof record.grade !== "string" || !VALID_GRADES.has(record.grade as RatingGrade)) {
     return false;
   }

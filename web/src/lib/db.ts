@@ -174,9 +174,13 @@ function rowToRecord(row: RatingRow): RatingRecord {
   };
 }
 
-/** Public read guard: hides expired rows and legacy incomplete / default C-0 rows. */
+/** Public read guard: hides expired rows, non-X-Article legacy rows, and incomplete/default C-0 rows. */
 function isPubliclyServable(record: RatingRecord, nowIso: string): boolean {
-  return record.expires_at > nowIso && isPersistableRating(record);
+  return (
+    record.is_article === true &&
+    record.expires_at > nowIso &&
+    isPersistableRating(record)
+  );
 }
 
 function safeRowsToRecords(rows: RatingRow[], nowIso: string): RatingRecord[] {
@@ -379,7 +383,7 @@ export class SqliteStorage implements StorageBackend {
     nowIso = new Date().toISOString()
   ): Promise<RatingRecord | null> {
     const stmt = this.db.prepare(
-      `SELECT * FROM ratings WHERE tweet_id = ? AND expires_at > ? LIMIT 1`
+      `SELECT * FROM ratings WHERE tweet_id = ? AND expires_at > ? AND is_article = 1 LIMIT 1`
     );
     const row = stmt.get(tweetId, nowIso) as RatingRow | undefined;
     return row ? safeRowsToRecords([row], nowIso)[0] ?? null : null;
@@ -392,7 +396,7 @@ export class SqliteStorage implements StorageBackend {
     if (tweetIds.length === 0) return {};
     const placeholders = tweetIds.map(() => "?").join(", ");
     const stmt = this.db.prepare(
-      `SELECT * FROM ratings WHERE tweet_id IN (${placeholders}) AND expires_at > ?`
+      `SELECT * FROM ratings WHERE tweet_id IN (${placeholders}) AND expires_at > ? AND is_article = 1`
     );
     const rows = stmt.all(...tweetIds, nowIso) as RatingRow[];
     const map: Record<string, RatingRecord> = {};
@@ -481,7 +485,7 @@ export class SqliteStorage implements StorageBackend {
   async listLeaderboard(query: LeaderboardQuery = {}): Promise<LeaderboardResponse> {
     const nowIso = query.nowIso ?? new Date().toISOString();
     const stmt = this.db.prepare(
-      `SELECT * FROM ratings WHERE expires_at > ? ORDER BY total_score DESC, rated_at DESC`
+      `SELECT * FROM ratings WHERE expires_at > ? AND is_article = 1 ORDER BY total_score DESC, rated_at DESC`
     );
     const rows = stmt.all(nowIso) as RatingRow[];
     return computeLeaderboardResponse(safeRowsToRecords(rows, nowIso), {
@@ -976,7 +980,7 @@ export class PostgresStorage implements StorageBackend {
   ): Promise<RatingRecord | null> {
     const res = await this.q<RatingRow>(
       "getCachedRating",
-      `SELECT * FROM ratings WHERE tweet_id = $1 AND expires_at > $2 LIMIT 1`,
+      `SELECT * FROM ratings WHERE tweet_id = $1 AND expires_at > $2 AND is_article = TRUE LIMIT 1`,
       [tweetId, nowIso]
     );
     return res.rows[0] ? safeRowsToRecords([res.rows[0]], nowIso)[0] ?? null : null;
@@ -989,7 +993,7 @@ export class PostgresStorage implements StorageBackend {
     if (tweetIds.length === 0) return {};
     const res = await this.q<RatingRow>(
       "getRatingsBatch",
-      `SELECT * FROM ratings WHERE tweet_id = ANY($1::text[]) AND expires_at > $2`,
+      `SELECT * FROM ratings WHERE tweet_id = ANY($1::text[]) AND expires_at > $2 AND is_article = TRUE`,
       [tweetIds, nowIso]
     );
     const map: Record<string, RatingRecord> = {};
@@ -1088,11 +1092,11 @@ export class PostgresStorage implements StorageBackend {
 
   async listLeaderboard(query: LeaderboardQuery = {}): Promise<LeaderboardResponse> {
     const nowIso = query.nowIso ?? new Date().toISOString();
-    // Expired rows (incl. historical broken results after their 24h TTL) are
-    // filtered in SQL so they never reach the public leaderboard or its stats.
+    // Expired rows and historical non-X-Article rows are filtered in SQL so they
+    // never reach the public leaderboard or its stats.
     const res = await this.q<RatingRow>(
       "listLeaderboard",
-      `SELECT * FROM ratings WHERE expires_at > $1 ORDER BY total_score DESC, rated_at DESC`,
+      `SELECT * FROM ratings WHERE expires_at > $1 AND is_article = TRUE ORDER BY total_score DESC, rated_at DESC`,
       [nowIso]
     );
     return computeLeaderboardResponse(safeRowsToRecords(res.rows, nowIso), {

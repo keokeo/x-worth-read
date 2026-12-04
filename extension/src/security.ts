@@ -25,7 +25,7 @@ export const MAX_DISMISSED_IDS = 200;
 export const MAX_ENQUEUE_BATCH = 50;
 
 const VALID_GRADES = new Set<RatingGrade>(["S", "A", "B", "C"]);
-const VALID_QUEUE_KINDS = new Set<QueueItemKind>(["article", "long_post"]);
+const VALID_QUEUE_KINDS = new Set<QueueItemKind>(["article"]);
 const VALID_QUEUE_STATUSES = new Set<QueueItemStatus>(["pending", "rated"]);
 const VALID_CLEAR_MODES = new Set<ClearQueueMode>(["rated", "all"]);
 const VALID_REPLIES_SOURCES = new Set<"twitterapi.io" | "unavailable">([
@@ -364,8 +364,7 @@ export function sanitizeFeedArticleCandidate(
     sanitizeDisplayText(raw.authorName, 80) ||
     (normalizedHandle ? `@${normalizedHandle}` : "X 用户");
   const titleOrExcerpt =
-    sanitizeDisplayText(raw.titleOrExcerpt, 160) ||
-    (raw.kind === "article" ? "X 长文" : "X 长帖");
+    sanitizeDisplayText(raw.titleOrExcerpt, 160) || "X 长文";
 
   return {
     tweetId: raw.tweetId,

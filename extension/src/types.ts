@@ -79,7 +79,7 @@ export interface VisibleDomMetrics {
   bookmarkToLikeRatio: number | null;
 }
 
-export type QueueItemKind = "article" | "long_post";
+export type QueueItemKind = "article";
 export type QueueItemStatus = "pending" | "rated";
 export type ClearQueueMode = "rated" | "all";
 

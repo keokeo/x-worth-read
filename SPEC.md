@@ -30,7 +30,7 @@ x-worth-read/
     │   ├── api/ratings/batch/route.ts # POST 批量查已缓存评级（免限额、供信息流秒出等级）
     │   └── api/leaderboard/route.ts   # GET 公开好文榜查询
     ├── src/lib/
-    │   ├── fxtwitter.ts       # 免费 FxTwitter API 拉取 X Article / 蓝 V 长帖正文与精确指标
+    │   ├── fxtwitter.ts       # 免费 FxTwitter API 拉取 X 长文（X Article）正文与精确指标（非 X Article 直接 422 拒绝）
     │   ├── replies.ts         # 可插拔评论抓取接口（优先 twitterapi.io，无 Key 时优雅降级为空数组）
     │   ├── layer1.ts          # 确定性互动指标计算 + 中英文水评/互吹过滤正则
     │   ├── vertex.ts          # Vertex AI gemini-4-hydrogen (thinkingLevel=LOW) 评分引擎 + 重试
@@ -47,9 +47,9 @@ x-worth-read/
 1. **零风控铁律**：
    - 严禁在前端主动请求 X 内部 GraphQL、严禁自动翻页/爬评论、严禁读取或外传用户 X Cookie；
    - 仅从页面 DOM 读取 `tweet_id`（严格匹配 `/^\d{15,22}$/`）及卡片上已渲染的公开互动数字。
-2. **两阶段递进交互（覆盖 X Article + 蓝 V 超长折叠帖）**：
+2. **两阶段递进交互（仅支持 X 长文 / X Article，普通推文与蓝 V 长贴不参与评级）**：
    - **阶段 1（信息流零 X 请求）**：
-     - 识别含 X Article 卡片或带「显示更多 / Show more」的蓝 V 长帖；
+     - 仅识别主帖自身为 X Article 的卡片与阅读页（自动排除蓝 V 长贴、带 `Show more` 按钮的普通长贴，以及仅引用了 X Article 的普通推文）；
      - 纯本地读取卡片可见赞/藏/评数字显示轻量初筛签（如高藏赞比）；
      - 仅处理**当前实际可见于视口**的卡片（排除屏幕外、零尺寸、`hidden` / `aria-hidden` / `display:none` / `visibility:hidden` / `opacity:0` 及祖先隐藏的节点），滚动 / IntersectionObserver 防抖触发即时收录；
      - 批量防抖调用后端 `POST /api/ratings/batch`（仅传 `tweet_ids[]`），若服务端缓存已有评级，直接亮出 `S / A / B / C` 等级徽章；**启用 BYOK 本地 Key 时跳过该查询**（内容脚本发送前向后台复核 BYOK 状态，后台再兜底拦截）；
@@ -72,9 +72,8 @@ x-worth-read/
 ### 2. 后端抓取、评分与防骗契约（`web/`）
 1. **混合双源抓取**：
    - **正文与指标**：请求 `https://api.fxtwitter.com/i/status/{tweet_id}`（支持配置 `HTTP_PROXY` / `HTTPS_PROXY` 方便本地代理联调）：
-     - 若存在 `tweet.article.content.blocks`，拼接所有文本块作为正文并取 `tweet.article.title`；
-     - 否则取 `tweet.text`；
-     - 若正文总长 `< 280` 字符且无 `article`，返回清晰提示（`NOT_LONG_FORM`，不浪费模型额度）。
+     - 仅当主帖存在 `tweet.article`（非空正文 `blocks` / `title` / `preview_text`）时视为 X Article，拼接所有文本块作为正文并取 `tweet.article.title`；
+     - 普通推文、蓝 V 长贴及仅引用了 X Article 的推文一律直接返回 HTTP `422`（`NOT_LONG_FORM`，「仅支持 X 长文（X Article），普通推文与长贴不参与避雷评级」），0 次调用评论源、0 次调用模型、不写缓存不入榜，并退还单 IP / 全站评级额度（保留防探测计数防刷）。
    - **评论区（可插拔 `RepliesProvider`）**：
      - 实现 `twitterapi.io` provider（配置 `TWITTERAPI_IO_KEY` 时抓取前 20 条热门/高相关回复）；
      - **未配置 `TWITTERAPI_IO_KEY` 或评论源超时失败时，绝不报错中断**：优雅降级为 `top_replies_sample = []`，在结果中标记 `replies_source: "unavailable"`，模型按中性保守分处理并如实说明。

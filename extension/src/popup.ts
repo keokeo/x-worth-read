@@ -21,7 +21,8 @@ import {
 
 const SETTINGS_KEY = "x_worthread_settings";
 const QUEUE_STORAGE_KEY = "x_worthread_queue";
-export const EMPTY_QUEUE_TEXT = "去刷 X 信息流吧，看到的长文会自动收到这里";
+export const EMPTY_QUEUE_TEXT =
+  "去刷 X 信息流吧，看到的 X 长文（X Article）会自动收到这里";
 export const BATCH_DELAY_MS = 600;
 
 const GRADE_STYLE: Record<RatingGrade, { bg: string; label: string }> = {
@@ -277,15 +278,6 @@ export function renderQueueItemsDom(
       gradeBadge.style.background = style.bg;
       top.appendChild(gradeBadge);
     }
-
-    const kindBadge = createEl(
-      "span",
-      item.kind === "article"
-        ? "kind-badge kind-article"
-        : "kind-badge kind-long-post",
-      item.kind === "article" ? "长文" : "长帖"
-    );
-    top.appendChild(kindBadge);
 
     const authorSpan = createEl("span", "author", formatAuthorLabel(item));
     top.appendChild(authorSpan);

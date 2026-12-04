@@ -211,6 +211,7 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
         })
       )
     ).toBe(false);
+    expect(isPersistableRating(makeRecord({ is_article: false }))).toBe(false);
     expect(isPersistableRating(makeRecord({ total_score: 90 }))).toBe(false);
     expect(isPersistableRating(makeRecord({ grade: "S" }))).toBe(false);
     expect(isPersistableRating(makeRecord({ tags: [] }))).toBe(false);
@@ -439,28 +440,41 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
           verdict: "已完成综合评级，请结合分项分决定是否精读。",
         })
       );
+      await storage.saveRating(
+        makeRecord({
+          tweet_id: "2126661354790789209",
+          is_article: false, // historical Blue-V long post row
+        })
+      );
 
       const board = await storage.listLeaderboard({ nowIso });
       expect(board.items.map((r) => r.tweet_id)).toEqual(["2126661354790789201"]);
       expect(board.total).toBe(1);
       expect(board.stats).toEqual({ total_rated: 1, s_count: 0, a_count: 1, b_count: 0, c_count: 0 });
 
-      // Legacy C/0 rows are never served as cache hits / batch hits either.
+      // Legacy C/0 rows and historical non-X-Article rows are never served as cache hits / batch hits either.
       expect(await storage.getCachedRating("2126661354790789203", nowIso)).toBeNull();
+      expect(await storage.getCachedRating("2126661354790789209", nowIso)).toBeNull();
       expect(
         Object.keys(
           await storage.getRatingsBatch(
-            ["2126661354790789201", "2126661354790789202", "2126661354790789203"],
+            [
+              "2126661354790789201",
+              "2126661354790789202",
+              "2126661354790789203",
+              "2126661354790789209",
+            ],
             nowIso
           )
         )
       ).toEqual(["2126661354790789201"]);
 
-      // Pure compute guard (used by both backends) also drops expired rows.
+      // Pure compute guard (used by both backends) also drops expired and non-X-Article rows.
       const computed = computeLeaderboardResponse(
         [
           makeRecord({ tweet_id: "2126661354790789204" }),
           makeRecord({ tweet_id: "2126661354790789205", expires_at: nowIso }),
+          makeRecord({ tweet_id: "2126661354790789206", is_article: false }),
         ],
         { nowIso }
       );
@@ -1019,6 +1033,7 @@ describe("BLOCK-3: vertex retry loop is capped by the absolute deadline", () => 
 describe("BLOCK-4: .gitignore ignores secrets/build/db sidecars and keeps .env.example", () => {
   it("matches every required path and re-includes the redacted templates", () => {
     const projectRoot = path.resolve(__dirname, "../../../..");
+    const hadGitBefore = fs.existsSync(path.join(projectRoot, ".git"));
     const gitignore = fs.readFileSync(path.join(projectRoot, ".gitignore"), "utf8");
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "xwr-gitignore-"));
     try {
@@ -1070,7 +1085,8 @@ describe("BLOCK-4: .gitignore ignores secrets/build/db sidecars and keeps .env.e
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-    // The temp repo never touches the project itself.
-    expect(fs.existsSync(path.join(projectRoot, ".git"))).toBe(false);
+    // The temp repo is cleaned up and never alters projectRoot/.git state.
+    expect(fs.existsSync(tmp)).toBe(false);
+    expect(fs.existsSync(path.join(projectRoot, ".git"))).toBe(hadGitBefore);
   });
 });

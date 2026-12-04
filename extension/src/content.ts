@@ -2,6 +2,7 @@ import {
   computeLocalPreScreenHint,
   detectLongFormArticleNode,
   extractFeedArticleMeta,
+  hasArticleMarkerElement,
   isElementVisibleInViewport,
   readVisibleDomMetrics,
 } from "./dom-utils";
@@ -333,7 +334,7 @@ function buildFallbackCandidate(tweetId: string): FeedArticleCandidate | null {
   if (!url) return null;
   return {
     tweetId,
-    kind: "long_post",
+    kind: "article",
     authorName: "X 用户",
     authorHandle: "",
     titleOrExcerpt: "X 长文",
@@ -553,6 +554,37 @@ function scheduleBatchLookup(tweetId: string) {
   }, 350);
 }
 
+function hasConnectedBarForArticle(tweetId: string, article: Element): boolean {
+  const bars = mountedBars.get(tweetId);
+  if (!bars) return false;
+  for (const bar of bars) {
+    if (bar.isConnected !== false && barArticles.get(bar) === article) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function deriveLocalPreScreenHint(
+  article: Element,
+  candidateMeta: FeedArticleCandidate | null
+): string | null {
+  if (candidateMeta) {
+    const { likes, bookmarks } = candidateMeta;
+    const bookmarkToLikeRatio =
+      likes && likes > 0 && bookmarks !== null
+        ? Math.round((bookmarks / likes) * 100) / 100
+        : null;
+    return computeLocalPreScreenHint({
+      likes,
+      bookmarks,
+      replies: null,
+      bookmarkToLikeRatio,
+    });
+  }
+  return computeLocalPreScreenHint(readVisibleDomMetrics(article));
+}
+
 function mountBarOnArticle(
   article: Element,
   tweetId: string,
@@ -568,8 +600,7 @@ function mountBarOnArticle(
   if (article.getAttribute(PROCESSED_ATTR) === tweetId) return;
   article.setAttribute(PROCESSED_ATTR, tweetId);
 
-  const metrics = readVisibleDomMetrics(article);
-  const localHint = computeLocalPreScreenHint(metrics);
+  const localHint = deriveLocalPreScreenHint(article, candidateMeta);
 
   const bar = document.createElement("div");
   bar.className = BAR_CLASS;
@@ -699,6 +730,24 @@ export async function applySettingsUpdatedBroadcast(
 export function scanFeed() {
   const articles = document.querySelectorAll("article");
   for (const article of Array.from(articles)) {
+    const processedId = article.getAttribute(PROCESSED_ATTR);
+    if (processedId && hasConnectedBarForArticle(processedId, article)) {
+      if (currentSettings.autoCollectFromFeed && !reportedFeedIds.has(processedId)) {
+        const existingCandidate = articleCandidates.get(processedId);
+        if (existingCandidate) {
+          scheduleAutoCollect(existingCandidate);
+        }
+      }
+      continue;
+    }
+
+    // Fast structural pre-check: skip normal tweets & Blue-V long posts before
+    // paying for layout/computed-style visibility checks or IntersectionObserver.
+    if (!hasArticleMarkerElement(article)) {
+      unobserveArticle(article);
+      continue;
+    }
+
     if (!isElementVisibleInViewport(article)) {
       observePendingArticle(article);
       continue;

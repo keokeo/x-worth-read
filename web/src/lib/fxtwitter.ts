@@ -1,4 +1,4 @@
-import { proxyFetch } from "./http";
+import { proxyFetch, type ProxyFetchOptions } from "./http";
 import type { FetchedTweet } from "./types";
 import { isValidTweetId, InvalidInputError } from "./validation";
 
@@ -16,7 +16,7 @@ export class NotLongFormError extends Error {
   readonly code = "NOT_LONG_FORM";
   readonly statusCode = 422;
 
-  constructor(message = "该帖正文不足 280 字且非 X Article 长文，无需消耗避雷评级额度") {
+  constructor(message = "仅支持 X 长文（X Article），普通推文与长贴不参与避雷评级") {
     super(message);
     this.name = "NotLongFormError";
   }
@@ -85,7 +85,7 @@ function deriveTitleFromText(text: string): string {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find((line) => line.length > 0);
-  if (!firstLine) return "无标题 X 长帖";
+  if (!firstLine) return "无标题 X 长文";
   return firstLine.length > 90 ? `${firstLine.slice(0, 87)}...` : firstLine;
 }
 
@@ -94,7 +94,7 @@ export const FXTWITTER_TIMEOUT_MS = 18_000;
 
 export async function fetchTweetFromFxTwitter(
   tweetId: string,
-  options: { timeoutMs?: number } = {}
+  options: { timeoutMs?: number; fetchImpl?: ProxyFetchOptions["fetchImpl"] } = {}
 ): Promise<FetchedTweet> {
   if (!isValidTweetId(tweetId)) {
     throw new InvalidInputError("Tweet ID 格式不合法");
@@ -110,6 +110,7 @@ export async function fetchTweetFromFxTwitter(
         "User-Agent": "X-WorthRead/1.0 (+https://x.com/KeoKeoZ)",
       },
       timeoutMs: resolveStageTimeout(options.timeoutMs, FXTWITTER_TIMEOUT_MS),
+      fetchImpl: options.fetchImpl,
     });
   } catch {
     throw new UpstreamFetchError("抓取 X 原文失败，请稍后重试");
@@ -143,18 +144,26 @@ export async function fetchTweetFromFxTwitter(
         .filter((line) => line.length > 0)
         .join("\n")
     : "";
+  const articleTitle = (tweet.article?.title || "").trim();
+  const articlePreview = (tweet.article?.preview_text || "").trim();
 
-  const isArticle = Boolean(tweet.article && (articleBody.length > 0 || tweet.article.title));
+  // Strictly require primary tweet.article (never treat Blue-V long posts,
+  // note_tweet/raw_text, or tweets quoting an article via tweet.quote as X Articles).
+  const isArticle = Boolean(
+    tweet.article &&
+      (articleBody.length > 0 || articleTitle.length > 0 || articlePreview.length > 0)
+  );
+  if (!isArticle) {
+    throw new NotLongFormError();
+  }
+
   const fallbackText = (tweet.text || "").trim();
   const content = (
     articleBody ||
-    tweet.article?.preview_text?.trim() ||
-    fallbackText
+    articlePreview ||
+    fallbackText ||
+    articleTitle
   ).trim();
-
-  if (!isArticle && content.length < 280) {
-    throw new NotLongFormError();
-  }
 
   const authorHandle = (tweet.author?.screen_name || "unknown").trim();
   const authorName = (tweet.author?.name || authorHandle).trim();

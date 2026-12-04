@@ -234,7 +234,7 @@ export function RatingCard({
             {expanded ? "收起详情 ▲" : "展开完整指标 ▼"}
           </button>
           <div className="flex items-center gap-3">
-            <span>{rating.is_article ? "X Article" : "蓝V长帖"}</span>
+            <span>X Article 长文</span>
             <a
               href={rating.url}
               target="_blank"

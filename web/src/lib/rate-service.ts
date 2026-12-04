@@ -132,10 +132,11 @@ export interface RateTweetDependencies {
  * Quota refund policy after atomic pre-reservation:
  * - TweetNotFoundError (404): keep per-IP & global quota consumed (no refund) so
  *   brute-force scanning of nonexistent Tweet IDs stops after the 5/day IP cap.
- * - NotLongFormError (422), ModelOutputInvalidError (502, incomplete model JSON),
+ * - NotLongFormError (422, non-X-Article tweets / Blue-V long posts),
+ *   ModelOutputInvalidError (502, incomplete model JSON),
  *   PipelineTimeoutError / DatabaseTimeoutError (503) & unexpected upstream/model
  *   5xx errors: refund the per-IP & global rating quota so users are not
- *   penalized for short posts, broken model output or transient outages, while
+ *   penalized for non-article posts, broken model output or transient outages, while
  *   the separate per-IP anti-probe counter (DAILY_PROBE_LIMIT, default 15/day) is
  *   NEVER refunded, capping total uncached upstream probing per IP per day.
  */
@@ -207,8 +208,8 @@ export async function rateOrGetCachedTweet(params: {
       "getCachedRating",
       storage.getCachedRating(params.tweetId, nowDate.toISOString())
     );
-    // Legacy incomplete/default C-0 rows are treated as cache misses (never served).
-    if (cached && isPersistableRating(cached)) {
+    // Legacy incomplete/default C-0 rows and historical non-X-Article rows are never served.
+    if (cached && cached.is_article === true && isPersistableRating(cached)) {
       const snapshot = await boundedDb("readQuotaSnapshot", readQuotaSnapshot({
         storage,
         ip: normalizedIp,
@@ -433,7 +434,7 @@ export async function rateOrGetCachedTweet(params: {
         fxBudgetMs,
         () => new PipelineTimeoutError("fxtwitter")
       );
-      if (!tweet.is_article && tweet.content.trim().length < 280) {
+      if (!tweet.is_article) {
         throw new NotLongFormError();
       }
 

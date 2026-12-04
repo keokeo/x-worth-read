@@ -511,7 +511,7 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
     expect(fetchRepliesMock).toHaveBeenCalledTimes(0);
     expect(rateTweetMock).toHaveBeenCalledTimes(0);
 
-    // Case 2: Non-article short tweet (<280 chars) returned directly by fetchTweet
+    // Case 2: Non-article long post (>500 chars, is_article=false) returned directly by fetchTweet
     await expect(
       rateOrGetCachedTweet({
         tweetId: "2126661354790785702",
@@ -527,7 +527,7 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
           fetchTweet: async (id: string) => ({
             ...makeFakeTweet(id),
             is_article: false,
-            content: "太短了，只有十几个字。",
+            content: "这是一篇超过五百字的蓝V长贴，包含详细实测数据但不是 X Article。".repeat(30),
           }),
           rateTweet: rateTweetMock,
         },
@@ -535,6 +535,9 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
     ).rejects.toBeInstanceOf(NotLongFormError);
     expect(fetchRepliesMock).toHaveBeenCalledTimes(0);
     expect(rateTweetMock).toHaveBeenCalledTimes(0);
+    expect(
+      await storage.getCachedRating("2126661354790785702", now.toISOString())
+    ).toBeNull();
 
     // Case 3: 404 TweetNotFoundError
     await expect(

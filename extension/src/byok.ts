@@ -809,7 +809,7 @@ function deriveTitleFromText(text: string): string {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find((line) => line.length > 0);
-  if (!firstLine) return "无标题 X 长帖";
+  if (!firstLine) return "无标题 X 长文";
   return firstLine.length > 90 ? `${firstLine.slice(0, 87)}...` : firstLine;
 }
 
@@ -1007,23 +1007,30 @@ export async function rateTweetWithByok(
           .filter((line) => line.length > 0)
           .join("\n")
       : "";
+  const articleTitle = (tweet.article?.title || "").trim();
+  const articlePreview = (tweet.article?.preview_text || "").trim();
 
+  // Strictly require primary tweet.article (never treat Blue-V long posts or
+  // tweets quoting an article via tweet.quote as an X Article).
   const isArticle = Boolean(
-    tweet.article && (articleBody.length > 0 || tweet.article.title)
+    tweet.article &&
+      (articleBody.length > 0 || articleTitle.length > 0 || articlePreview.length > 0)
   );
-  const content = (
-    articleBody ||
-    tweet.article?.preview_text?.trim() ||
-    (tweet.text || "").trim()
-  ).trim();
 
-  if (!isArticle && content.length < 280) {
+  if (!isArticle) {
     return safeError(
       "NOT_LONG_FORM",
-      "该帖正文不足 280 字且非 X Article 长文，无需消耗避雷评级额度",
+      "仅支持 X 长文（X Article），普通推文与长贴不参与避雷评级",
       422
     );
   }
+
+  const content = (
+    articleBody ||
+    articlePreview ||
+    (tweet.text || "").trim() ||
+    articleTitle
+  ).trim();
 
   const authorHandle = (tweet.author?.screen_name || "unknown").trim();
   const authorName = (tweet.author?.name || authorHandle).trim();

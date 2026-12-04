@@ -14,9 +14,15 @@ const HANDLE_FROM_STATUS_HREF_REGEX =
 const CONTROL_CHAR_REGEX = /[\u0000-\u001F\u007F]/g;
 const NON_CONTENT_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
 
+const INLINE_STYLE_REGEX_CACHE = new Map<string, RegExp>();
+
 function parseInlineStyleProp(styleAttr: string | null, prop: string): string {
   if (!styleAttr) return "";
-  const regex = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`, "i");
+  let regex = INLINE_STYLE_REGEX_CACHE.get(prop);
+  if (!regex) {
+    regex = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`, "i");
+    INLINE_STYLE_REGEX_CACHE.set(prop, regex);
+  }
   const match = styleAttr.match(regex);
   return match ? match[1].replace(/!important/i, "").trim().toLowerCase() : "";
 }
@@ -122,7 +128,7 @@ function isTransformCollapsed(transform: string): boolean {
   return /scale[xy]?\(\s*0(?:\.0+)?\s*[,)]/.test(transform);
 }
 
-function isSingleElementHidden(node: Element): boolean {
+function isElementHiddenByAttrOrTag(node: Element): boolean {
   const tag = (node.tagName || "").toUpperCase();
   if (NON_CONTENT_TAGS.has(tag)) return true;
 
@@ -138,14 +144,10 @@ function isSingleElementHidden(node: Element): boolean {
     typeof node.getAttribute === "function"
       ? node.getAttribute("aria-hidden")
       : null;
-  if (
-    typeof ariaHidden === "string" &&
-    ariaHidden.trim().toLowerCase() === "true"
-  ) {
-    return true;
-  }
+  return typeof ariaHidden === "string" && ariaHidden.trim().toLowerCase() === "true";
+}
 
-  const style = resolveStyle(node);
+function isStyleHidden(style: ResolvedStyle): boolean {
   if (style.display === "none") return true;
   if (style.visibility === "hidden" || style.visibility === "collapse") return true;
   if (style.contentVisibility === "hidden") return true;
@@ -160,24 +162,15 @@ function isSingleElementHidden(node: Element): boolean {
     if (Number.isFinite(fontSize) && fontSize <= 0) return true;
   }
 
-  if (isClippedAway(style)) return true;
-  if (isTransformCollapsed(style.transform)) return true;
-
-  return false;
+  return isClippedAway(style) || isTransformCollapsed(style.transform);
 }
 
-function isHiddenWithin(el: Element, boundary?: Element | null): boolean {
-  let cur: Element | null = el;
-  const docEl =
-    typeof document !== "undefined" ? document.documentElement ?? null : null;
-
-  while (cur) {
-    if (isSingleElementHidden(cur)) return true;
-    if (boundary && cur === boundary) break;
-    if (docEl && cur === docEl) break;
-    cur = cur.parentElement;
-  }
-  return false;
+function isSingleElementHidden(
+  node: Element,
+  preResolvedStyle?: ResolvedStyle
+): boolean {
+  if (isElementHiddenByAttrOrTag(node)) return true;
+  return isStyleHidden(preResolvedStyle ?? resolveStyle(node));
 }
 
 interface Box {
@@ -278,25 +271,48 @@ function measureVisibleRegion(
 }
 
 /**
- * Visible clip box for content inside `el`: viewport intersected with every
- * ancestor (and `el` itself) whose overflow clips its children.
+ * Single upward pass over ancestors of `el`: verifies no ancestor is hidden AND
+ * intersects every overflow-clipping ancestor into `clip` in one walk (halving
+ * getComputedStyle calls compared to separate hidden + clip passes).
+ * Returns null if any ancestor is hidden or clips `targetRect` / `clip` away.
  */
-function computeClipBoxFor(el: Element, viewport: Box, includeSelf: boolean): Box | null {
-  let clip: Box | null = viewport;
-  let cur: Element | null = includeSelf ? el : el.parentElement;
-  while (cur && clip) {
-    if (isRootLayoutElement(cur)) break;
+function walkAncestorsVisibilityAndClip(
+  el: Element,
+  initialClip: Box | null,
+  targetRect?: Box
+): { clip: Box | null } | null {
+  const docEl =
+    typeof document !== "undefined" ? (document.documentElement ?? null) : null;
+  let clip: Box | null = initialClip;
+  let reachedRootLayout = false;
+  let cur: Element | null = el.parentElement;
+
+  while (cur) {
+    if (isElementHiddenByAttrOrTag(cur)) return null;
     const style = resolveStyle(cur);
-    if (clipsOverflow(style) && style.display !== "contents") {
-      const rect = readRect(cur as unknown as { getBoundingClientRect?: () => unknown });
-      if (rect) {
-        if (rect.width <= 0 || rect.height <= 0) return null;
-        clip = intersectBoxes(clip, rect);
+    if (isStyleHidden(style)) return null;
+
+    if (clip && !reachedRootLayout) {
+      if (isRootLayoutElement(cur)) {
+        reachedRootLayout = true;
+      } else if (clipsOverflow(style) && style.display !== "contents") {
+        const curRect = readRect(
+          cur as unknown as { getBoundingClientRect?: () => unknown }
+        );
+        if (curRect) {
+          if (curRect.width <= 0 || curRect.height <= 0) return null;
+          clip = intersectBoxes(clip, curRect);
+          if (!clip) return null;
+          if (targetRect && !intersectBoxes(targetRect, clip)) return null;
+        }
       }
     }
+
+    if (docEl && cur === docEl) break;
     cur = cur.parentElement;
   }
-  return clip;
+
+  return { clip };
 }
 
 /**
@@ -307,14 +323,22 @@ function computeClipBoxFor(el: Element, viewport: Box, includeSelf: boolean): Bo
  * that intersects the viewport and every overflow-clipping ancestor.
  */
 export function isNodeActuallyVisible(el: Element | null | undefined): boolean {
-  if (!el) return false;
-  if (el.isConnected === false) return false;
-  if (isHiddenWithin(el)) return false;
+  if (!el || el.isConnected === false) return false;
+  if (isElementHiddenByAttrOrTag(el)) return false;
+  const selfStyle = resolveStyle(el);
+  if (isStyleHidden(selfStyle)) return false;
+
   const viewport = getMeasurableViewport();
-  if (!viewport) return true;
-  const clip = computeClipBoxFor(el, viewport, false);
-  if (!clip) return false;
-  return measureVisibleRegion(el, clip) !== false;
+  if (!viewport) {
+    return walkAncestorsVisibilityAndClip(el, null) !== null;
+  }
+
+  const selfRegion = measureVisibleRegion(el, viewport, selfStyle);
+  if (selfRegion === false) return false;
+
+  return (
+    walkAncestorsVisibilityAndClip(el, viewport, selfRegion ?? undefined) !== null
+  );
 }
 
 /**
@@ -324,25 +348,24 @@ export function isNodeActuallyVisible(el: Element | null | undefined): boolean {
  * real bounding box (used to gate whole feed cards).
  */
 export function isElementVisibleInViewport(el: Element): boolean {
-  if (!el) return false;
-  if (el.isConnected === false) return false;
-  if (isHiddenWithin(el)) return false;
+  if (!el || el.isConnected === false) return false;
 
   const viewport = readViewport();
   if (!viewport) return false;
 
   const rect = readRect(el as unknown as { getBoundingClientRect?: () => unknown });
-  if (!rect) return false;
-  if (!(rect.width > 0 && rect.height > 0)) return false;
+  if (!rect || !(rect.width > 0 && rect.height > 0)) return false;
 
-  const clip = computeClipBoxFor(el, {
+  const viewportBox: Box = {
     top: 0,
     left: 0,
     bottom: viewport.height,
     right: viewport.width,
-  }, false);
-  if (!clip) return false;
-  return intersectBoxes(rect, clip) !== null;
+  };
+  if (!intersectBoxes(rect, viewportBox)) return false;
+
+  if (isSingleElementHidden(el)) return false;
+  return walkAncestorsVisibilityAndClip(el, viewportBox, rect) !== null;
 }
 
 interface TextRangeLike {
@@ -423,35 +446,46 @@ function isTextNodeVisible(node: Node, clipBox: Box | null): boolean {
  */
 export function extractVisibleText(root: Element | null | undefined): string {
   if (!root) return "";
-  if (isHiddenWithin(root)) return "";
+  if (isElementHiddenByAttrOrTag(root)) return "";
+  const rootStyle = resolveStyle(root);
+  if (isStyleHidden(rootStyle)) return "";
 
   const viewport = getMeasurableViewport();
+  const ancestorRes = walkAncestorsVisibilityAndClip(root, viewport);
+  if (!ancestorRes) return "";
+
   let rootClip: Box | null = null;
-  if (viewport) {
-    const ancestorClip = computeClipBoxFor(root, viewport, false);
-    if (!ancestorClip) return "";
-    const region = measureVisibleRegion(root, ancestorClip);
+  if (viewport && ancestorRes.clip) {
+    const region = measureVisibleRegion(root, ancestorRes.clip, rootStyle);
     if (region === false) return "";
-    rootClip = region === null ? ancestorClip : clipForChildren(root, region, ancestorClip);
+    rootClip =
+      region === null
+        ? ancestorRes.clip
+        : clipForChildren(root, region, ancestorRes.clip, rootStyle);
   }
 
-  const walkNode = (node: Node, clip: Box | null): string => {
+  const walkNode = (node: Node, clip: Box | null, isRoot = false): string => {
     if (node.nodeType === 3) {
       return isTextNodeVisible(node, clip) ? node.textContent || "" : "";
     }
 
     if (node.nodeType === 1 || node.nodeType === undefined) {
       const el = node as Element;
-      if (isSingleElementHidden(el)) {
-        return "";
-      }
-
       let childClip = clip;
-      if (clip) {
+
+      if (!isRoot) {
+        if (isElementHiddenByAttrOrTag(el)) {
+          return "";
+        }
         const style = resolveStyle(el);
-        const region = measureVisibleRegion(el, clip, style);
-        if (region === false) return "";
-        if (region !== null) childClip = clipForChildren(el, region, clip, style);
+        if (isStyleHidden(style)) {
+          return "";
+        }
+        if (clip) {
+          const region = measureVisibleRegion(el, clip, style);
+          if (region === false) return "";
+          if (region !== null) childClip = clipForChildren(el, region, clip, style);
+        }
       }
 
       if (el.childNodes && el.childNodes.length > 0) {
@@ -483,7 +517,7 @@ export function extractVisibleText(root: Element | null | undefined): string {
     return "";
   };
 
-  return walkNode(root, rootClip);
+  return walkNode(root, rootClip, true);
 }
 
 function clipForChildren(
@@ -505,15 +539,44 @@ const ARTICLE_SELECTORS = [
   '[data-testid="article-title"]',
   'a[href*="/i/article"]',
   'a[href*="/article/"]',
-  '[data-testid="card.wrapper"] [data-testid="article-title"]',
+  'a[href*="/articles/"]',
 ].join(", ");
 
 const ARTICLE_TITLE_SELECTORS = [
   '[data-testid="twitter-article-title"]',
-  '[data-testid="card.wrapper"] [data-testid="article-title"]',
   '[data-testid="article-title"]',
   '[data-testid="twitterArticleReadView"] h1',
 ];
+
+const X_ARTICLE_PATH_REGEX =
+  /^\/(?:i\/articles?(?:\/|$|[?#])|[A-Za-z0-9_]{1,30}\/articles?\/)/i;
+const ALLOWED_X_HOSTS = new Set([
+  "x.com",
+  "www.x.com",
+  "mobile.x.com",
+  "twitter.com",
+  "www.twitter.com",
+  "mobile.twitter.com",
+]);
+const QUOTED_TWEET_INNER_SELECTOR =
+  '[data-testid="User-Name"], [data-testid="User-Names"], [data-testid="Tweet-User-Avatar"], [data-testid="tweetText"], time, a[href*="/status/"]';
+
+function isXArticleHref(href: string | null | undefined): boolean {
+  if (!href) return false;
+  const trimmed = href.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/")) {
+    return !trimmed.startsWith("//") && X_ARTICLE_PATH_REGEX.test(trimmed);
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    if (!ALLOWED_X_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+    return X_ARTICLE_PATH_REGEX.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Strictly extracts a 15-22 digit tweet ID from an href string.
@@ -671,7 +734,13 @@ function isQuotedContainer(el: Element): boolean {
   if (tag === "ARTICLE") return true;
   const testId = el.getAttribute("data-testid") || "";
   if (testId === "quoteTweet" || testId === "quotedTweet") return true;
-  if (el.getAttribute("role") === "link" && tag !== "A") return true;
+  if (el.getAttribute("role") === "link" && tag !== "A") {
+    // Distinguish a Quote Tweet card (<div role="link"> embedding quoted author /
+    // avatar / timestamp / status link / tweetText) from a clickable primary
+    // X Article card wrapper (contains none of those quoted-tweet markers).
+    if (typeof el.querySelector !== "function") return true;
+    return el.querySelector(QUOTED_TWEET_INNER_SELECTOR) !== null;
+  }
   return false;
 }
 
@@ -793,8 +862,29 @@ function findPrimaryElement(article: Element, selector: string): Element | null 
   return nonQuoted ?? matches[0];
 }
 
+function isPrimaryArticleMarker(el: Element, article: Element): boolean {
+  if (isInsideAncestorMatch(el, article, isQuotedContainer)) return false;
+  if ((el.tagName || "").toUpperCase() === "A") {
+    if (isInsideAncestorMatch(el, article, isInsideTweetText)) return false;
+    if (!isXArticleHref(el.getAttribute("href"))) return false;
+  }
+  return isNodeActuallyVisible(el);
+}
+
 /**
- * Detects whether an X <article> DOM node represents an X Article or Blue-V long post.
+ * Fast zero-layout structural pre-check for scanFeed() so normal tweets and
+ * Blue-V long posts bail out before paying for getBoundingClientRect/getComputedStyle.
+ */
+export function hasArticleMarkerElement(article: Element): boolean {
+  if (typeof article.querySelector === "function") {
+    return article.querySelector(ARTICLE_SELECTORS) !== null;
+  }
+  return article.querySelectorAll(ARTICLE_SELECTORS).length > 0;
+}
+
+/**
+ * Detects whether an X <article> DOM node represents a genuine primary X Article
+ * (excluding Blue-V long posts and normal tweets that merely quote an X Article).
  * Purely inspects already-rendered visible DOM elements.
  */
 export function detectLongFormArticleNode(article: Element): {
@@ -802,46 +892,24 @@ export function detectLongFormArticleNode(article: Element): {
   kind: QueueItemKind | null;
   tweetId: string | null;
 } {
-  const { tweetId } = extractPrimaryTweetId(article);
+  const markers = Array.from(article.querySelectorAll(ARTICLE_SELECTORS));
+  if (markers.length === 0) {
+    return { isCandidate: false, kind: null, tweetId: null };
+  }
 
+  const hasPrimaryArticleDom = markers.some((el) =>
+    isPrimaryArticleMarker(el, article)
+  );
+  if (!hasPrimaryArticleDom) {
+    return { isCandidate: false, kind: null, tweetId: null };
+  }
+
+  const { tweetId } = extractPrimaryTweetId(article);
   if (!tweetId) {
     return { isCandidate: false, kind: null, tweetId: null };
   }
 
-  // 1. X Article markers (cover, read view, rich text view, article card, article link)
-  const hasArticleDom = Array.from(article.querySelectorAll(ARTICLE_SELECTORS)).some(
-    (el) => isNodeActuallyVisible(el)
-  );
-  if (hasArticleDom) {
-    return { isCandidate: true, kind: "article", tweetId };
-  }
-
-  // 2. Blue-V long post with "Show more" / "显示更多" button
-  const hasShowMoreLink = Array.from(
-    article.querySelectorAll('[data-testid="tweet-text-show-more-link"]')
-  ).some((el) => isNodeActuallyVisible(el));
-  if (hasShowMoreLink) {
-    return { isCandidate: true, kind: "long_post", tweetId };
-  }
-
-  const textControls = Array.from(article.querySelectorAll("span, a, button"));
-  const hasShowMoreText = textControls.some((el) => {
-    if (!isNodeActuallyVisible(el)) return false;
-    const txt = extractVisibleText(el).trim();
-    return txt === "Show more" || txt === "显示更多";
-  });
-  if (hasShowMoreText) {
-    return { isCandidate: true, kind: "long_post", tweetId };
-  }
-
-  // 3. Expanded long post (>= 280 chars in primary visible tweetText)
-  const tweetTextEl = findPrimaryElement(article, '[data-testid="tweetText"]');
-  const tweetTextLen = extractVisibleText(tweetTextEl).trim().length;
-  if (tweetTextLen >= 280) {
-    return { isCandidate: true, kind: "long_post", tweetId };
-  }
-
-  return { isCandidate: false, kind: null, tweetId };
+  return { isCandidate: true, kind: "article", tweetId };
 }
 
 /**
@@ -898,11 +966,13 @@ export function extractFeedArticleMeta(
     authorName = authorHandle ? `@${authorHandle}` : "X 用户";
   }
 
-  // Extract titleOrExcerpt: prioritize visible X Article title, fallback to first ~90 chars of visible tweetText
+  // Extract titleOrExcerpt: prioritize visible primary X Article title (skipping quoted containers),
+  // fallback to first ~90 chars of visible primary tweetText.
   let titleOrExcerpt = "";
   for (const selector of ARTICLE_TITLE_SELECTORS) {
     const titleEls = Array.from(article.querySelectorAll(selector));
     for (const titleEl of titleEls) {
+      if (isInsideAncestorMatch(titleEl, article, isQuotedContainer)) continue;
       if (!isNodeActuallyVisible(titleEl)) continue;
       const candidateTitle = normalizeCollapsedText(extractVisibleText(titleEl), 140);
       if (candidateTitle) {
@@ -922,7 +992,7 @@ export function extractFeedArticleMeta(
   }
 
   if (!titleOrExcerpt) {
-    titleOrExcerpt = detected.kind === "article" ? "X 长文" : "X 长帖";
+    titleOrExcerpt = "X 长文";
   }
 
   const metrics = readVisibleDomMetrics(article);
@@ -944,6 +1014,7 @@ export function readVisibleDomMetrics(article: Element): VisibleDomMetrics {
     for (const tid of testIds) {
       const btns = Array.from(article.querySelectorAll(`[data-testid="${tid}"]`));
       for (const btn of btns) {
+        if (isInsideAncestorMatch(btn, article, isQuotedContainer)) continue;
         if (!isNodeActuallyVisible(btn)) continue;
         const aria = btn.getAttribute("aria-label") || "";
         const fromText = parseCompactCount(extractVisibleText(btn));
