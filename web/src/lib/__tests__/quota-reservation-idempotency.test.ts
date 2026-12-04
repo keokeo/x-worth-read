@@ -19,20 +19,11 @@ import {
   rateOrGetCachedTweet,
 } from "../rate-service";
 import { buildIpQuotaKey, GLOBAL_ANON_QUOTA_KEY, getDayKey } from "../ratelimit";
-import type { RepliesProvider } from "../replies";
-import type { FetchedTweet, RepliesFetchResult } from "../types";
+import type { FetchedTweet } from "../types";
 import type { VertexRatingResult } from "../vertex";
 
 const now = new Date("2026-12-03T10:00:00Z");
 const dayKey = getDayKey(now);
-
-const NOOP_REPLIES: RepliesProvider = {
-  name: "noop",
-  isConfigured: () => false,
-  async fetchReplies(): Promise<RepliesFetchResult> {
-    return { source: "unavailable", reason: "mock", replies: [] };
-  },
-};
 
 function makeTweet(tweetId: string): FetchedTweet {
   return {
@@ -54,10 +45,9 @@ function makeVertexResult(): VertexRatingResult {
     normalized: normalizeAndClampModelRating({
       grade: "A",
       total_score: 82,
-      breakdown: { content_45: 38, replies_35: 27, metrics_20: 17 },
+      breakdown: { evidence: 33, density: 29, honesty: 20 },
       tags: ["实战复盘"],
       verdict: "一手复盘数据扎实，值得精读。",
-      reply_sentiment: "样本评论稀疏/未展开。",
       unique_value: "给出完整的渠道转化漏斗数据。",
     }),
     model: "gemini-4-hydrogen",
@@ -134,7 +124,6 @@ function rate(storage: SqliteStorage, clock?: () => number, tweetId = "212666135
     probeLimit: 15,
     now,
     storage,
-    repliesProvider: NOOP_REPLIES,
     clock,
     deps: { fetchTweet: async () => makeTweet(tweetId), rateTweet: async () => makeVertexResult() },
   });
@@ -323,7 +312,7 @@ describe("FINAL-3: Postgres operations honour the remaining deadline and the res
     // Without an explicit budget it falls back to the driver-level bound.
     await pg.saveRating({
       tweet_id: "1",
-      breakdown: { content_45: 1, replies_35: 1, metrics_20: 1 },
+      breakdown: { content: 3, parts: null },
       metrics: {},
       tags: [],
     } as never);

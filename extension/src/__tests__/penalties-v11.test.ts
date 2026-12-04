@@ -38,9 +38,10 @@ function makeRating(overrides: Partial<RatingRecord> = {}): RatingRecord {
       reply_to_like_ratio: 0.13,
       engagement_rate_pct: 2.6,
     },
+    scoring_version: 2,
     grade: "A",
     total_score: 76,
-    breakdown: { content_45: 40, replies_35: 30, metrics_20: 18 },
+    breakdown: { content: 88, parts: { evidence: 35, density: 31, honesty: 22 } },
     penalties: normalizePenalties([
       { type: "soft_ad", points: -8, label: "软广钩子", reason: "文末引流私域" },
       { type: "ai_fluff", points: -4, label: "AI注水", reason: "中段车轱辘话" },
@@ -48,15 +49,28 @@ function makeRating(overrides: Partial<RatingRecord> = {}): RatingRecord {
     penalty_total: -12,
     tags: ["营销", "复盘"],
     verdict: "有真实数据，但软广味道明显。",
-    reply_sentiment: "样本评论稀疏/未展开。",
     unique_value: "直接看文末转化漏斗表。",
-    replies_source: "unavailable",
-    replies_notice: null,
-    water_reply_count: 0,
-    substantive_reply_count: 0,
     model: "gemini-2.5-flash",
     rated_at: "2026-12-04T00:00:00.000Z",
     expires_at: "2026-12-05T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+/**
+ * A record exactly as the pre-v1.2 backend (still live until the v1.2 deploy) or
+ * an old local cache returns it: v1 scale, reply fields, no scoring_version.
+ */
+function legacyRating(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const { scoring_version: _v, breakdown: _b, ...rest } = makeRating();
+  return {
+    ...rest,
+    breakdown: { content_45: 40, replies_35: 30, metrics_20: 18 }, // old raw 88
+    reply_sentiment: "样本评论稀疏/未展开。",
+    replies_source: "twitterapi.io",
+    replies_notice: null,
+    water_reply_count: 2,
+    substantive_reply_count: 6,
     ...overrides,
   };
 }
@@ -70,23 +84,39 @@ const fakeMeasure: MeasureFn = (text, font) => {
 };
 
 describe("v1.1 extension: validateRatingRecord penalties compatibility", () => {
-  it("legacy cached / old-backend record without penalties → [] / 0, total untouched", () => {
-    const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 88, grade: "S" });
-    const v = validateRatingRecord(legacy);
-    expect(v).not.toBeNull();
-    expect(v).toMatchObject({ total_score: 88, grade: "S" });
-    // Legacy output carries neither key (readers default to [] / 0).
-    expect(v).not.toHaveProperty("penalties");
-    expect(v).not.toHaveProperty("penalty_total");
+  it("old-backend v1.1 record: old formula reconciles, then converts to the new scale", () => {
+    // old: 40+30+18-12 = 76 A → new: round(40×100/45)=89 - 12 = 77 A (replies & engagement dropped)
+    const v = validateRatingRecord(legacyRating());
+    expect(v).toMatchObject({
+      scoring_version: 2,
+      breakdown: { content: 89, parts: null },
+      total_score: 77,
+      grade: "A",
+      penalty_total: -12,
+    });
+    // reply fields are dropped from the stored / rendered record
+    for (const key of ["reply_sentiment", "replies_source", "replies_notice", "water_reply_count", "substantive_reply_count"]) {
+      expect(v).not.toHaveProperty(key);
+    }
+    // a tampered old total is still rejected before conversion
+    expect(validateRatingRecord(legacyRating({ total_score: 77 }))).toBeNull();
   });
 
-  it("legacy record keeps its historical total/grade even if they differ from the breakdown sum", () => {
-    const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 61, grade: "B" });
+  it("legacy v1.0 cache (no penalty keys) converts deterministically, historical total ignored", () => {
+    const { penalties: _p, penalty_total: _t, ...legacy } = legacyRating({ total_score: 61, grade: "B" });
     expect(validateRatingRecord(legacy)).toMatchObject({
-      total_score: 61,
-      grade: "B",
-      breakdown: { content_45: 40, replies_35: 30, metrics_20: 18 },
+      scoring_version: 2,
+      breakdown: { content: 89, parts: null },
+      penalties: [],
+      penalty_total: 0,
+      total_score: 89,
+      grade: "S",
     });
+  });
+
+  it("unknown future scoring_version is rejected (fail closed)", () => {
+    expect(validateRatingRecord(makeRating({ scoring_version: 3 as never }))).toBeNull();
+    expect(validateRatingRecord(makeRating({ scoring_version: "2" as never }))).toBeNull();
   });
 
   it("consistent v1.1 record passes with derived values", () => {
@@ -141,7 +171,7 @@ describe("v1.1 extension: validateRatingRecord penalties compatibility", () => {
     const make = (pen: { type: "soft_ad" | "clickbait_anxiety"; points: number }[], total: number, grade: RatingRecord["grade"]) => {
       const penalties = normalizePenalties(pen.map((p) => ({ ...p, label: "毒点", reason: "依据" })));
       return makeRating({
-        breakdown: { content_45: 35, replies_35: 25, metrics_20: 18 },
+        breakdown: { content: 78, parts: { evidence: 32, density: 28, honesty: 18 } },
         penalties,
         penalty_total: penalties.reduce((s, p) => s + p.points, 0),
         total_score: total,
@@ -200,38 +230,23 @@ describe("v1.1 extension: validateRatingRecord penalties compatibility", () => {
     expect(Array.from(v!.penalties![1].reason).length).toBeLessThanOrEqual(24);
   });
 
-  it("returns derived (integer) breakdown values for v1.1 records", () => {
+  it("returns derived (integer) breakdown values", () => {
     const v = validateRatingRecord(
-      makeRating({ breakdown: { content_45: 39.6, replies_35: 30.2, metrics_20: 17.9 } })
+      makeRating({ breakdown: { content: 88, parts: { evidence: 34.6, density: 31.2, honesty: 22.1 } } })
     );
-    expect(v?.breakdown).toEqual({ content_45: 40, replies_35: 30, metrics_20: 18 });
+    expect(v?.breakdown).toEqual({ content: 88, parts: { evidence: 35, density: 31, honesty: 22 } });
   });
 
   it("validated output re-validates (queue cache round-trip is stable)", () => {
-    const once = validateRatingRecord(makeRating());
-    expect(validateRatingRecord(JSON.parse(JSON.stringify(once)))).toEqual(once);
-    const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 88, grade: "S" });
-    const legacyOnce = validateRatingRecord(legacy);
-    expect(validateRatingRecord(JSON.parse(JSON.stringify(legacyOnce)))).toEqual(legacyOnce);
-  });
-
-  it("legacy v1.0 record with a historical total ≠ breakdown sum stays valid across repeated round-trips", () => {
-    // breakdown sums to 88 (S), but the historical record says 61 / B.
-    const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 61, grade: "B" });
     const hop = (r: unknown) => JSON.parse(JSON.stringify(r)); // persistence / runtime messaging
-    const first = validateRatingRecord(hop(legacy));
-    const second = validateRatingRecord(hop(first));
-    const third = validateRatingRecord(hop(second));
-    for (const v of [first, second, third]) {
-      expect(v).toMatchObject({ total_score: 61, grade: "B" });
-      expect(v).not.toHaveProperty("penalties");
-      expect(v).not.toHaveProperty("penalty_total");
+    for (const input of [makeRating(), legacyRating(), (({ penalties: _p, penalty_total: _t, ...r }) => r)(legacyRating())]) {
+      const first = validateRatingRecord(hop(input));
+      expect(first).not.toBeNull();
+      const second = validateRatingRecord(hop(first));
+      const third = validateRatingRecord(hop(second));
+      expect(second).toEqual(first);
+      expect(third).toEqual(first);
     }
-    expect(second).toEqual(first);
-    expect(third).toEqual(first);
-    // Adding either v1.1 key to that same record still drops it into the strict branch.
-    expect(validateRatingRecord({ ...hop(first), penalties: [] })).toBeNull();
-    expect(validateRatingRecord({ ...hop(first), penalty_total: 0 })).toBeNull();
   });
 });
 
@@ -239,17 +254,15 @@ describe("v1.1 extension BYOK: same scoring contract as backend", () => {
   const base = {
     grade: "S",
     total_score: 99,
-    breakdown: { content_45: 40, replies_35: 30, metrics_20: 18 },
+    breakdown: { evidence: 35, density: 31, honesty: 22 },
     tags: ["复盘"],
     verdict: "有数据",
-    reply_sentiment: "样本评论稀疏/未展开",
     unique_value: "看漏斗表",
   };
 
   it("recomputes total/grade with clamped penalties", () => {
     const out = validateAndNormalizeByokModelOutput(
-      { ...base, penalties: [{ type: "soft_ad", points: 8, label: "软广钩子", reason: "引流私域" }] },
-      true
+      { ...base, penalties: [{ type: "soft_ad", points: 8, label: "软广钩子", reason: "引流私域" }] }
     );
     expect(out).toMatchObject({ raw_total: 88, penalty_total: -8, total_score: 80, grade: "A" });
   });
@@ -266,7 +279,7 @@ describe("v1.1 extension BYOK: same scoring contract as backend", () => {
         { type: "evil", points: -5, label: "x", reason: "y" },
       ],
     ]) {
-      const out = validateAndNormalizeByokModelOutput({ ...base, penalties }, true);
+      const out = validateAndNormalizeByokModelOutput({ ...base, penalties });
       const record = makeRating({
         grade: out.grade,
         total_score: out.total_score,
@@ -289,6 +302,9 @@ describe("v1.1 extension BYOK: same scoring contract as backend", () => {
     expect(BYOK_SYSTEM_PROMPT).toBe(buildScoringSystemPrompt("评分引擎"));
     expect(BYOK_SYSTEM_PROMPT).toContain('"penalties"');
     expect(BYOK_SYSTEM_PROMPT).toContain("无实质内容，直接跳过");
+    for (const banned of ["评论", "水评", "reply_sentiment", "top_replies_sample"]) {
+      expect(BYOK_SYSTEM_PROMPT).not.toContain(banned);
+    }
   });
 });
 
@@ -315,6 +331,14 @@ describe("v1.1 Canvas 2x card: pure layout", () => {
     expect(noPen.subtitle).not.toContain("毒点");
   });
 
+  it("v1.2: 2x card shows 正文 /100 with its sub-dimensions and only the 定性 / 干货 rows", () => {
+    const L = computeRatingCardLayout(makeRating(), fakeMeasure);
+    expect(L.subtitle).toBe("正文 88/100（一手实证 35/40 · 信息密度 31/35 · 逻辑诚实 22/25） · 毒点 -12");
+    expect(L.rows.map((r) => r.prefix)).toEqual(["定性：", "干货/读法："]);
+    const allText = [L.headline, L.subtitle, ...L.rows.flatMap((r) => r.lines), ...L.title.lines].join("\n");
+    for (const banned of ["评论", "互动", "藏/赞", "/45", "/80"]) expect(allText).not.toContain(banned);
+  });
+
   it("uses the action-level headline", () => {
     for (const g of ["S", "A", "B", "C"] as const) {
       expect(computeRatingCardLayout(makeRating({ grade: g }), fakeMeasure).headline).toContain(
@@ -329,7 +353,6 @@ describe("v1.1 Canvas 2x card: pure layout", () => {
       makeRating({
         title: long,
         verdict: long,
-        reply_sentiment: long,
         unique_value: long,
         penalties: normalizePenalties([
           { type: "soft_ad", points: -15, label: "很长很长的软广标签", reason: "很长很长很长很长很长很长很长很长很长很长很长" },
@@ -437,6 +460,23 @@ describe("v1.1 overlay penalty strip", () => {
     expect(text).toContain(`${ACTION_LABELS.A} · 76/100`);
     const strip = all.find((n) => n.className === "penalty");
     expect(strip?.attributes.get("role")).toBe("note");
+  });
+
+  it("v1.2: overlay renders the three pure-content bars and no replies / engagement dimension", () => {
+    const { text, all } = render(makeRating());
+    expect(all.filter((n) => n.className === "bar-box")).toHaveLength(3);
+    for (const needle of ["一手实证", "35/40", "信息密度", "31/35", "逻辑诚实", "22/25"]) {
+      expect(text).toContain(needle);
+    }
+    for (const banned of ["评论", "互动", "藏/赞", "/45", "/80", "保守分"]) expect(text).not.toContain(banned);
+  });
+
+  it("v1.2: a converted legacy record (no sub-dimensions) renders one 正文 /100 bar", () => {
+    const { text, all } = render(
+      makeRating({ breakdown: { content: 89, parts: null }, penalties: [], penalty_total: 0, total_score: 89, grade: "S" })
+    );
+    expect(all.filter((n) => n.className === "bar-box")).toHaveLength(1);
+    expect(text).toContain("89/100");
   });
 
   it("keeps the card clean (no strip, no fake '0 毒点') without penalties", () => {

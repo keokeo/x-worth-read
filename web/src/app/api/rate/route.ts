@@ -24,6 +24,7 @@ import {
 } from "@/lib/ratelimit";
 import { InvalidInputError, parseTweetId } from "@/lib/validation";
 import { VertexConfigError, VertexUnavailableError } from "@/lib/vertex";
+import { toWireRecord } from "@/lib/wire";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -110,7 +111,11 @@ export async function POST(request: Request) {
       ownerToken,
       forceRefresh,
     });
-    return corsJson(request, result, { status: 200 });
+    return corsJson(
+      request,
+      { ...result, rating: toWireRecord(result.rating) },
+      { status: 200 }
+    );
   } catch (err) {
     if (err instanceof ClientIpUnavailableError) {
       logSafeApiError({

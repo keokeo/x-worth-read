@@ -10,8 +10,9 @@ import {
   computeScore,
   formatPenaltySummary,
   gradeFromScore,
-  isScoreConsistent,
   normalizePenalties,
+  resolveRecordScore,
+  SCORING_VERSION,
   sanitizeShortText,
   type RatingPenalty,
 } from "../../shared/scoring";
@@ -136,7 +137,7 @@ describe("v1.1 penalties: deterministic clamp (normalizePenalties)", () => {
 });
 
 describe("v1.1 score / grade recomputation (computeScore)", () => {
-  const full = { content_45: 45, replies_35: 35, metrics_20: 20 };
+  const full = { content: 100, parts: { evidence: 40, density: 35, honesty: 25 } };
   const pen = (points: number): RatingPenalty[] => normalizePenalties([p("ai_fluff", points)]);
 
   it.each([
@@ -153,15 +154,15 @@ describe("v1.1 score / grade recomputation (computeScore)", () => {
 
   it("penalty can push across every grade boundary", () => {
     // raw 89 → -4 = 85 S ; -5 = 84 A
-    const b89 = { content_45: 40, replies_35: 31, metrics_20: 18 };
+    const b89 = { content: 89 };
     expect(computeScore(b89, pen(-4))).toMatchObject({ raw_total: 89, total_score: 85, grade: "S" });
     expect(computeScore(b89, pen(-5))).toMatchObject({ total_score: 84, grade: "A" });
     // raw 80 → -5 = 75 A ; -6 = 74 B
-    const b80 = { content_45: 36, replies_35: 28, metrics_20: 16 };
+    const b80 = { content: 80 };
     expect(computeScore(b80, pen(-5))).toMatchObject({ total_score: 75, grade: "A" });
     expect(computeScore(b80, pen(-6))).toMatchObject({ total_score: 74, grade: "B" });
     // raw 70 → -10 = 60 B ; -11 = 59 C
-    const b70 = { content_45: 30, replies_35: 26, metrics_20: 14 };
+    const b70 = { content: 70 };
     expect(computeScore(b70, pen(-10))).toMatchObject({ total_score: 60, grade: "B" });
     expect(computeScore(b70, pen(-11))).toMatchObject({ total_score: 59, grade: "C" });
   });
@@ -170,30 +171,48 @@ describe("v1.1 score / grade recomputation (computeScore)", () => {
     const heavy = normalizePenalties([p("ai_fluff", -15), p("soft_ad", -15), p("clickbait_anxiety", -10)]);
     expect(heavy.reduce((s, x) => s + x.points, 0)).toBe(-40);
     expect(computePenaltyTotal(heavy)).toBe(-30);
-    const low = { content_45: 10, replies_35: 5, metrics_20: 3 };
+    const low = { content: 18 };
     expect(computeScore(low, heavy)).toMatchObject({ raw_total: 18, penalty_total: -30, total_score: 0, grade: "C" });
   });
 
   it("clamps out-of-range components and never exceeds 100", () => {
-    expect(computeScore({ content_45: 99, replies_35: 99, metrics_20: 99 })).toMatchObject({
+    expect(computeScore({ parts: { evidence: 99, density: 99, honesty: 99 } })).toMatchObject({
       breakdown: full,
       raw_total: 100,
       total_score: 100,
       grade: "S",
     });
-    expect(computeScore({ content_45: -5, replies_35: Number.NaN, metrics_20: 7.6 })).toMatchObject({
-      breakdown: { content_45: 0, replies_35: 0, metrics_20: 8 },
+    expect(computeScore({ content: 140 })).toMatchObject({ breakdown: { content: 100, parts: null }, total_score: 100 });
+    expect(computeScore({ content: -5 })).toMatchObject({ breakdown: { content: 0, parts: null }, total_score: 0 });
+    expect(computeScore({ content: Number.NaN })).toMatchObject({ total_score: 0 });
+    expect(computeScore({ parts: { evidence: -5, density: 7.6, honesty: Number.NaN } })).toMatchObject({
+      breakdown: { content: 8, parts: { evidence: 0, density: 8, honesty: 0 } },
       total_score: 8,
     });
   });
 
-  it("isScoreConsistent accepts penalized totals and rejects forged ones", () => {
+  it("resolveRecordScore accepts penalized current-scale totals and rejects forged ones", () => {
     const penalties = normalizePenalties([p("soft_ad", -8), p("ai_fluff", -4)]);
-    const breakdown = { content_45: 38, replies_35: 27, metrics_20: 17 }; // 82
-    expect(isScoreConsistent({ grade: "B", total_score: 70, breakdown, penalties })).toBe(true);
-    expect(isScoreConsistent({ grade: "A", total_score: 82, breakdown, penalties })).toBe(false);
-    // legacy: no penalties field at all → v1.0 rule
-    expect(isScoreConsistent({ grade: "A", total_score: 82, breakdown })).toBe(true);
+    const breakdown = { content: 82, parts: { evidence: 33, density: 29, honesty: 20 } };
+    const v = SCORING_VERSION;
+    expect(resolveRecordScore({ scoring_version: v, grade: "B", total_score: 70, breakdown, penalties }))
+      .toMatchObject({ total_score: 70, grade: "B", penalty_total: -12 });
+    expect(resolveRecordScore({ scoring_version: v, grade: "A", total_score: 82, breakdown, penalties }))
+      .toBeNull();
+    expect(resolveRecordScore({ scoring_version: v, grade: "A", total_score: 82, breakdown })).not.toBeNull();
+    // Unknown future scale → fail closed.
+    expect(resolveRecordScore({ scoring_version: 3, grade: "A", total_score: 82, breakdown })).toBeNull();
+    // parts must add up to content and stay in range; parts may be null (converted legacy record).
+    const tampered = { content: 82, parts: { evidence: 40, density: 29, honesty: 20 } };
+    expect(resolveRecordScore({ scoring_version: v, grade: "A", total_score: 82, breakdown: tampered })).toBeNull();
+    const overCap = { content: 82, parts: { evidence: 41, density: 21, honesty: 20 } };
+    expect(resolveRecordScore({ scoring_version: v, grade: "A", total_score: 82, breakdown: overCap })).toBeNull();
+    expect(
+      resolveRecordScore({ scoring_version: v, grade: "A", total_score: 82, breakdown: { content: 82, parts: null } })
+    ).toMatchObject({ breakdown: { content: 82, parts: null } });
+    expect(
+      resolveRecordScore({ scoring_version: v, grade: "S", total_score: 100, breakdown: { content: 101, parts: null } })
+    ).toBeNull();
   });
 });
 
@@ -201,10 +220,9 @@ describe("v1.1 model output normalization (backend layer1)", () => {
   const base = {
     grade: "S",
     total_score: 99,
-    breakdown: { content_45: 40, replies_35: 30, metrics_20: 18 }, // raw 88
+    breakdown: { evidence: 35, density: 31, honesty: 22 }, // raw 88
     tags: ["营销复盘"],
     verdict: "有数据但软广明显",
-    reply_sentiment: "样本评论稀疏/未展开",
     unique_value: "看文末转化漏斗表即可",
   };
 
@@ -236,17 +254,19 @@ describe("v1.1 model output normalization (backend layer1)", () => {
     const n = normalizeAndClampModelRating({ ...base, penalties: [p("soft_ad", -8)] });
     const rec = {
       is_article: true,
+      scoring_version: SCORING_VERSION,
       grade: n.grade,
       total_score: n.total_score,
       breakdown: n.breakdown,
       penalties: n.penalties,
       tags: n.tags,
       verdict: n.verdict,
-      reply_sentiment: n.reply_sentiment,
       unique_value: n.unique_value,
     };
     expect(isPersistableRating(rec)).toBe(true);
     expect(isPersistableRating({ ...rec, total_score: 88, grade: "S" })).toBe(false);
+    // Only current-scale records are persisted (legacy rows are converted on read).
+    expect(isPersistableRating({ ...rec, scoring_version: undefined })).toBe(false);
   });
 });
 
@@ -283,9 +303,18 @@ describe("v1.1 action labels, summary, prompt", () => {
       "幸存者偏差",
       "无实质内容，直接跳过",
       "严禁当「老好人」",
-      "严禁编造评论内容",
+      '"breakdown": {"evidence": 0-40整数, "density": 0-35整数, "honesty": 0-25整数}',
+      "一手实证（0–40）",
+      "信息密度（0–35）",
+      "逻辑诚实（0–25）",
+      "满分 100",
+      "S: >=85 | A: 75–84 | B: 60–74 | C: <60",
     ]) {
       expect(VERTEX_SYSTEM_PROMPT).toContain(needle);
+    }
+    // v1.2: the replies dimension is gone from the prompt entirely.
+    for (const banned of ["评论", "水评", "互动比值", "互动率", "藏赞比", "reply_sentiment", "top_replies_sample", "replies_35", "content_45", "metrics"]) {
+      expect(VERTEX_SYSTEM_PROMPT).not.toContain(banned);
     }
   });
 });
@@ -356,11 +385,10 @@ function newRecord(tweetId: string, expiresAt: string): RatingRecord {
   const n = normalizeAndClampModelRating({
     grade: "S",
     total_score: 88,
-    breakdown: { content_45: 40, replies_35: 30, metrics_20: 18 },
+    breakdown: { evidence: 35, density: 31, honesty: 22 },
     penalties: [p("soft_ad", -8, "软广钩子", "文末引流私域")],
     tags: ["新"],
     verdict: "新判词",
-    reply_sentiment: "样本评论稀疏/未展开",
     unique_value: "新干货",
   });
   return {
@@ -374,6 +402,7 @@ function newRecord(tweetId: string, expiresAt: string): RatingRecord {
     char_len: 3000,
     estimated_read_mins: 6,
     metrics: METRICS,
+    scoring_version: SCORING_VERSION,
     grade: n.grade,
     total_score: n.total_score,
     breakdown: n.breakdown,
@@ -381,12 +410,7 @@ function newRecord(tweetId: string, expiresAt: string): RatingRecord {
     penalty_total: n.penalty_total,
     tags: n.tags,
     verdict: n.verdict,
-    reply_sentiment: n.reply_sentiment,
     unique_value: n.unique_value,
-    replies_source: "unavailable",
-    replies_notice: null,
-    water_reply_count: 0,
-    substantive_reply_count: 0,
     model: "gemini-4-hydrogen",
     usage: null,
     rated_at: "2026-12-04T00:00:00.000Z",
@@ -404,7 +428,7 @@ describe("v1.1 legacy cache compatibility — SQLite", () => {
     dir = null;
   });
 
-  it("migrates a v1.0 DB in place (add nullable column), legacy rows read as []/0 without re-scoring", async () => {
+  it("migrates a v1.0 DB in place (add nullable columns), legacy rows converted to the new scale on read", async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "xwr-v11-"));
     const dbPath = path.join(dir, "legacy.db");
     const sqlite = (process as unknown as { getBuiltinModule: (id: string) => any }).getBuiltinModule(
@@ -422,11 +446,24 @@ describe("v1.1 legacy cache compatibility — SQLite", () => {
     storage = new SqliteStorage(dbPath);
     const legacy = await storage.getCachedRating("2126661354790799001");
     expect(legacy).not.toBeNull();
-    expect(legacy).toMatchObject({ penalties: [], penalty_total: 0, total_score: 82, grade: "A" });
+    // 38/45 → round(38×100/45)=84, replies 27 & metrics 17 dropped → 84 A (raw row untouched).
+    expect(legacy).toMatchObject({
+      scoring_version: SCORING_VERSION,
+      breakdown: { content: 84, parts: null },
+      penalties: [],
+      penalty_total: 0,
+      total_score: 84,
+      grade: "A",
+    });
 
     await storage.saveRating(newRecord("2126661354790799002", "2099-01-01T00:00:00.000Z"));
     const fresh = await storage.getCachedRating("2126661354790799002");
-    expect(fresh).toMatchObject({ penalty_total: -8, total_score: 80, grade: "A" });
+    expect(fresh).toMatchObject({
+      penalty_total: -8,
+      total_score: 80,
+      grade: "A",
+      breakdown: { content: 88, parts: { evidence: 35, density: 31, honesty: 22 } },
+    });
     expect(fresh?.penalties).toEqual([
       { type: "soft_ad", label: "软广钩子", points: -8, reason: "文末引流私域" },
     ]);
@@ -434,9 +471,10 @@ describe("v1.1 legacy cache compatibility — SQLite", () => {
     const batch = await storage.getRatingsBatch(["2126661354790799001", "2126661354790799002"]);
     expect(Object.keys(batch).sort()).toEqual(["2126661354790799001", "2126661354790799002"]);
     const board = await storage.listLeaderboard({ view: "all" });
-    expect(board.items.map((i) => [i.tweet_id, i.penalty_total])).toEqual([
-      ["2126661354790799001", 0],
-      ["2126661354790799002", -8],
+    // Sorted by converted score: legacy 84 before new 80.
+    expect(board.items.map((i) => [i.tweet_id, i.total_score, i.penalty_total])).toEqual([
+      ["2126661354790799001", 84, 0],
+      ["2126661354790799002", 80, -8],
     ]);
     await storage.close();
 
@@ -494,13 +532,16 @@ describe("v1.1 legacy cache compatibility — Postgres (Neon)", () => {
     const pg = new PostgresStorage("postgres://x", { poolFactory: () => spy });
     await pg.getCachedRating("2126661354790799001");
     expect(seen[0]).toMatch(/ALTER TABLE ratings ADD COLUMN IF NOT EXISTS penalties_json TEXT;/);
+    expect(seen[0]).toMatch(/ALTER TABLE ratings ADD COLUMN IF NOT EXISTS scoring_version INTEGER;/);
     expect(seen[0]).not.toMatch(/\bDROP\b/i);
-    for (const line of seen[0].split("\n").filter((l) => l.includes("penalties_json"))) {
+    for (const line of seen[0]
+      .split("\n")
+      .filter((l) => l.includes("penalties_json") || l.includes("scoring_version"))) {
       expect(line).not.toMatch(/NOT NULL/i); // nullable: old rows & rollback-safe
     }
   });
 
-  it("rows without the column (pre-migration SELECT *) or with NULL read as []/0, unchanged totals", async () => {
+  it("rows without the columns (pre-migration SELECT *) or with NULL convert to the new scale", async () => {
     const withoutCol = legacyRow("2126661354790799011", "2099-01-01T00:00:00.000Z");
     const withNull = { ...legacyRow("2126661354790799012", "2099-01-01T00:00:00.000Z"), penalties_json: null };
     const withPen = {
@@ -516,9 +557,10 @@ describe("v1.1 legacy cache compatibility — Postgres (Neon)", () => {
     const { pool } = makeFakePgPool([withoutCol, withNull, withPen, forged]);
     const pg = new PostgresStorage("postgres://x", { poolFactory: () => pool, leaderboardCacheTtlMs: 0 });
     const batch = await pg.getRatingsBatch(["x"]);
-    expect(batch["2126661354790799011"]).toMatchObject({ penalties: [], penalty_total: 0, total_score: 82 });
-    expect(batch["2126661354790799012"]).toMatchObject({ penalties: [], penalty_total: 0, total_score: 82 });
-    expect(batch["2126661354790799013"]).toMatchObject({ penalty_total: -12, total_score: 70, grade: "B" });
+    expect(batch["2126661354790799011"]).toMatchObject({ penalties: [], penalty_total: 0, total_score: 84, grade: "A" });
+    expect(batch["2126661354790799012"]).toMatchObject({ penalties: [], penalty_total: 0, total_score: 84, grade: "A" });
+    // 84 - 12 = 72 → B
+    expect(batch["2126661354790799013"]).toMatchObject({ penalty_total: -12, total_score: 72, grade: "B" });
     expect(batch["2126661354790799014"]).toBeUndefined();
     const board = await pg.listLeaderboard();
     expect(board.items).toHaveLength(3);

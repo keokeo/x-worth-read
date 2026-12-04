@@ -1,8 +1,11 @@
 import type {
   Layer1Metrics,
+  LegacyRatingBreakdown,
+  LEGACY_V11_REPLY_FIELDS,
   RatingBreakdown,
   RatingGrade,
   RatingPenalty,
+  ScoringVersion,
 } from "../shared/scoring";
 
 export type {
@@ -12,8 +15,6 @@ export type {
   RatingGrade,
   RatingPenalty,
 } from "../shared/scoring";
-
-export type RepliesSource = "twitterapi.io" | "unavailable";
 
 export interface RawTweetMetrics {
   likes: number;
@@ -36,26 +37,6 @@ export interface FetchedTweet {
   metrics: RawTweetMetrics;
 }
 
-export interface ReplyItem {
-  id: string;
-  author_handle: string;
-  text: string;
-  likes: number;
-}
-
-export interface RepliesFetchResult {
-  source: RepliesSource;
-  reason?: string;
-  replies: ReplyItem[];
-}
-
-export interface FilteredRepliesResult {
-  substantive_replies: ReplyItem[];
-  water_reply_count: number;
-  author_self_reply_count: number;
-  substantive_reply_count: number;
-}
-
 export interface ModelUsage {
   prompt_tokens: number;
   candidate_tokens: number;
@@ -75,28 +56,32 @@ export interface RatingRecord {
   char_len: number;
   estimated_read_mins: number;
   metrics: Layer1Metrics;
+  /** 评分口径；旧口径记录读取时已确定性换算，内存中的记录一律为当前口径。 */
+  scoring_version: ScoringVersion;
   grade: RatingGrade;
   total_score: number;
   breakdown: RatingBreakdown;
-  /**
-   * v1.1 毒点扣分项（已确定性钳位）。旧缓存记录读取时平滑回退为 `[]`。
-   */
+  /** v1.1 毒点扣分项（已确定性钳位）。旧缓存记录读取时平滑回退为 `[]`。 */
   penalties: RatingPenalty[];
   /** clamp(sum(penalties.points), -30, 0)；始终由 penalties 派生，旧记录为 0。 */
   penalty_total: number;
   tags: string[];
   verdict: string;
-  reply_sentiment: string;
   unique_value: string;
-  replies_source: RepliesSource;
-  replies_notice: string | null;
-  water_reply_count: number;
-  substantive_reply_count: number;
   model: string;
   usage: ModelUsage | null;
   rated_at: string;
   expires_at: string;
 }
+
+/**
+ * API 对外记录 = 当前口径记录 + v1.1 客户端严格校验所需的旧字段
+ * （breakdown.content_45 / replies_35 / metrics_20 之和恰等于 content，
+ * 评论字段为固定说明文案）。只在 API 出口由 `toWireRecord` 生成。
+ */
+export type WireRatingRecord = Omit<RatingRecord, "breakdown"> & {
+  breakdown: RatingBreakdown & LegacyRatingBreakdown;
+} & typeof LEGACY_V11_REPLY_FIELDS;
 
 export interface QuotaInfo {
   bypassed: boolean;
@@ -105,18 +90,14 @@ export interface QuotaInfo {
   charged: boolean;
 }
 
-export interface RateApiResponse {
+export interface RateApiResponse<R = RatingRecord> {
   cached: boolean;
-  rating: RatingRecord;
+  rating: R;
   quota: QuotaInfo;
 }
 
-export interface BatchRatingsResponse {
-  ratings: Record<string, RatingRecord>;
-}
-
-export interface LeaderboardResponse {
-  items: RatingRecord[];
+export interface LeaderboardResponse<R = RatingRecord> {
+  items: R[];
   total: number;
   tags: Array<{ tag: string; count: number }>;
   stats: {

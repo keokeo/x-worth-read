@@ -9,6 +9,7 @@ import {
 import {
   ACTION_LABELS,
   GRADE_COLORS,
+  breakdownBars,
   formatPenaltySummary,
 } from "../../web/src/shared/scoring";
 
@@ -148,10 +149,6 @@ const STATIC_OVERLAY_CSS = `
   background: #E2E8F0;
   color: #64748B;
 }
-.tag.warn {
-  background: #FEF3C7;
-  color: #92400E;
-}
 .title {
   font-size: 13.5px;
   font-weight: 800;
@@ -193,7 +190,6 @@ const STATIC_OVERLAY_CSS = `
 }
 .row strong { color: #0F172A; }
 .r-verdict { background: #F8FAFC; border-left-color: #0F172A; }
-.r-reply { background: #FFFBEB; border-left-color: #D97706; }
 .r-value { background: #ECFDF5; border-left-color: #059669; }
 .footer {
   display: flex;
@@ -366,15 +362,18 @@ export function showFloatingRatingCard(
   card.appendChild(top);
 
   // Breakdown bars
+  // Pure-content bars: the three sub-dimensions (or one 正文 bar for converted legacy records)
   const bars = createEl("div", "bars");
-  bars.appendChild(createBarBox("正文", rating.breakdown.content_45, 45, meta.color));
-  bars.appendChild(createBarBox("评论", rating.breakdown.replies_35, 35, "#D97706"));
-  bars.appendChild(createBarBox("互动", rating.breakdown.metrics_20, 20, "#2563EB"));
+  const barSpecs = breakdownBars(rating.breakdown);
+  bars.style.gridTemplateColumns = `repeat(${barSpecs.length}, 1fr)`;
+  for (const bar of barSpecs) {
+    bars.appendChild(createBarBox(bar.label, bar.value, bar.max, meta.color));
+  }
   card.appendChild(bars);
 
   // Toxic-point penalty strip: only when penalties exist (legacy cache → none,
   // never a fake "0 毒点"). Pure textContent, zero HTML interpolation.
-  const penalties = rating.penalties ?? [];
+  const penalties = rating.penalties;
   const penaltySummary = formatPenaltySummary(penalties);
   if (penaltySummary) {
     const strip = createEl("div", "penalty", `⚠ ${penaltySummary}`);
@@ -391,9 +390,6 @@ export function showFloatingRatingCard(
   if (tagStatus.label) {
     tagsWrap.appendChild(createEl("span", "tag muted", tagStatus.label));
   }
-  if (rating.replies_source === "unavailable") {
-    tagsWrap.appendChild(createEl("span", "tag warn", "评论源未配置·保守分"));
-  }
   card.appendChild(tagsWrap);
 
   // Article title
@@ -401,22 +397,13 @@ export function showFloatingRatingCard(
     createEl("div", "title", `@${rating.author_handle}｜${rating.title}`)
   );
 
-  // Metrics strip
+  // Meta strip: read time + public counts (display only, never scored)
   const metricsDiv = createEl("div", "metrics");
 
-  const ratioSpan = createEl("span");
-  ratioSpan.appendChild(document.createTextNode("藏/赞 "));
-  ratioSpan.appendChild(
-    createEl("b", undefined, rating.metrics.bookmark_to_like_ratio.toFixed(2))
-  );
-  metricsDiv.appendChild(ratioSpan);
-
-  const engSpan = createEl("span");
-  engSpan.appendChild(document.createTextNode("互动率 "));
-  engSpan.appendChild(
-    createEl("b", undefined, `${rating.metrics.engagement_rate_pct.toFixed(2)}%`)
-  );
-  metricsDiv.appendChild(engSpan);
+  const readSpan = createEl("span");
+  readSpan.appendChild(document.createTextNode("约 "));
+  readSpan.appendChild(createEl("b", undefined, `${rating.estimated_read_mins} 分钟`));
+  metricsDiv.appendChild(readSpan);
 
   const countsSpan = createEl("span");
   countsSpan.appendChild(document.createTextNode("赞 "));
@@ -428,10 +415,9 @@ export function showFloatingRatingCard(
   metricsDiv.appendChild(countsSpan);
   card.appendChild(metricsDiv);
 
-  // Three callout rows
+  // Callout rows
   const rows = createEl("div", "rows");
   rows.appendChild(createCalloutRow("r-verdict", "定性：", rating.verdict));
-  rows.appendChild(createCalloutRow("r-reply", "评论风向：", rating.reply_sentiment));
   rows.appendChild(createCalloutRow("r-value", "干货/读法：", rating.unique_value));
   card.appendChild(rows);
 

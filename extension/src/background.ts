@@ -8,12 +8,14 @@ import {
   BYOK_TRANSITIONS_KEY,
   ByokStorageNotConfirmedError,
   byokEntryHasGeminiKey,
+  byokEntryHasLegacyFields,
   clearByokSecrets,
   ensureTrustedLocalStorageAccess,
   normalizeByokSubmission,
   purgeByokFromSyncStorage,
   rateTweetWithByok,
   readByokSecretsStatus,
+  readByokStorageEntry,
   readByokTransitionRecords,
   saveByokSecrets,
   verifyByokStorageState,
@@ -25,6 +27,7 @@ import {
   MAX_BATCH_TWEET_IDS,
   MAX_DISMISSED_IDS,
   MAX_QUEUE_ITEMS,
+  sanitizeByokSecrets,
   sanitizeExtensionSettings,
   sanitizeFeedArticleCandidate,
   sanitizeStoredQueueState,
@@ -906,98 +909,133 @@ async function runByokKeyChange(
     }
     expected = submission.clear ? null : submission.secrets;
   }
+  return settleByokOp(await withModeLock(() => byokKeyChangeLocked(op, secrets, expected)));
+}
 
-  const result = await withModeLock(async (): Promise<ByokOpResult | { response: RuntimeResponse }> => {
-    bumpByokModeEpoch();
-    const id = createByokOpId();
-    activeByokOps.add(id);
-    let releaseMarker = true;
-    try {
-      // 1. TRUSTED_CONTEXTS (fail closed: nothing written).
-      try {
-        await ensureTrustedLocalStorageAccess();
-      } catch {
-        return {
-          response: {
-            ok: false,
-            error: "TRUSTED_STORAGE_UNAVAILABLE",
-            message: BYOK_TRUSTED_STORAGE_FAILED_MESSAGE,
-          },
-        };
-      }
+type ByokLockedResult = ByokOpResult | { response: RuntimeResponse };
 
-      // 2. Persist the in-flight record BEFORE touching the key.
-      const startedAt = Date.now();
-      const persisted = await mutateTransitionRecords((records) => {
-        records[id] = {
-          id,
-          op,
-          state: "in_flight",
-          startedAt,
-          updatedAt: startedAt,
-          expiresAt: startedAt + BYOK_TRANSITION_RECOVERY_MS,
-        };
-      });
-      if (!persisted) {
-        return {
-          response: {
-            ok: false,
-            error: "BYOK_TRANSITION_PERSIST_FAILED",
-            message: BYOK_TRANSITION_PERSIST_FAILED_MESSAGE,
-          },
-        };
-      }
-
-      // 3. The real write / removal, still inside the same critical section.
-      const write: Promise<unknown> = (async () => {
-        if (op === "clear") {
-          await clearByokSecrets();
-          return;
-        }
-        const saved = await saveByokSecrets(secrets ?? {});
-        if (!saved.ok) {
-          // Refused before writing, or the primitive's own read-back did not
-          // confirm the write (it is re-verified independently below anyway).
-          if (saved.reason === "INVALID_MODEL") throw new ByokSaveRejectedError(saved.message);
-          throw new ByokStorageNotConfirmedError(saved.reason);
-        }
-      })();
-      const writeFailureOf = (): Promise<ByokWriteFailure> =>
-        write.then(
-          () => null,
-          (err: unknown) => classifyByokWriteError(err)
-        );
-      const outcome = await settleStorageWrite(write);
-
-      if (outcome === "timeout") {
-        // Result unknown and the write may still land: keep the in-memory
-        // marker AND the persisted in_flight record until it settles, then
-        // confirm the real state inside the lock.
-        releaseMarker = false;
-        const settle = () =>
-          withModeLock(async () => {
-            activeByokOps.delete(id);
-            const late = await finalizeByokOp(id, op, await writeFailureOf(), expected);
-            return late.broadcast;
-          }).then((hasKey) => broadcastSettingsUpdated(hasKey));
-        void write.then(settle, settle).catch(() => undefined);
-        return {
-          response: { ok: false, error: "BYOK_STATE_UNCERTAIN", message: BYOK_STATE_UNCERTAIN_MESSAGE },
-          broadcast: true,
-        };
-      }
-
-      // 4. Confirm the real key state (still inside the lock, marker still held).
-      return await finalizeByokOp(id, op, await writeFailureOf(), expected);
-    } finally {
-      if (releaseMarker) activeByokOps.delete(id);
-    }
-  });
-
+async function settleByokOp(result: ByokLockedResult): Promise<RuntimeResponse> {
   if ("broadcast" in result) {
     await broadcastSettingsUpdated(result.broadcast);
   }
   return result.response;
+}
+
+/** Body of the BYOK critical section; MUST run inside withModeLock. */
+async function byokKeyChangeLocked(
+  op: ByokTransitionOp,
+  secrets: ByokSecrets | null,
+  expected: ByokSecrets | null
+): Promise<ByokLockedResult> {
+  bumpByokModeEpoch();
+  const id = createByokOpId();
+  activeByokOps.add(id);
+  let releaseMarker = true;
+  try {
+    // 1. TRUSTED_CONTEXTS (fail closed: nothing written).
+    try {
+      await ensureTrustedLocalStorageAccess();
+    } catch {
+      return {
+        response: {
+          ok: false,
+          error: "TRUSTED_STORAGE_UNAVAILABLE",
+          message: BYOK_TRUSTED_STORAGE_FAILED_MESSAGE,
+        },
+      };
+    }
+
+    // 2. Persist the in-flight record BEFORE touching the key.
+    const startedAt = Date.now();
+    const persisted = await mutateTransitionRecords((records) => {
+      records[id] = {
+        id,
+        op,
+        state: "in_flight",
+        startedAt,
+        updatedAt: startedAt,
+        expiresAt: startedAt + BYOK_TRANSITION_RECOVERY_MS,
+      };
+    });
+    if (!persisted) {
+      return {
+        response: {
+          ok: false,
+          error: "BYOK_TRANSITION_PERSIST_FAILED",
+          message: BYOK_TRANSITION_PERSIST_FAILED_MESSAGE,
+        },
+      };
+    }
+
+    // 3. The real write / removal, still inside the same critical section.
+    const write: Promise<unknown> = (async () => {
+      if (op === "clear") {
+        await clearByokSecrets();
+        return;
+      }
+      const saved = await saveByokSecrets(secrets ?? {});
+      if (!saved.ok) {
+        // Refused before writing, or the primitive's own read-back did not
+        // confirm the write (it is re-verified independently below anyway).
+        if (saved.reason === "INVALID_MODEL") throw new ByokSaveRejectedError(saved.message);
+        throw new ByokStorageNotConfirmedError(saved.reason);
+      }
+    })();
+    const writeFailureOf = (): Promise<ByokWriteFailure> =>
+      write.then(
+        () => null,
+        (err: unknown) => classifyByokWriteError(err)
+      );
+    const outcome = await settleStorageWrite(write);
+
+    if (outcome === "timeout") {
+      // Result unknown and the write may still land: keep the in-memory
+      // marker AND the persisted in_flight record until it settles, then
+      // confirm the real state inside the lock.
+      releaseMarker = false;
+      const settle = () =>
+        withModeLock(async () => {
+          activeByokOps.delete(id);
+          const late = await finalizeByokOp(id, op, await writeFailureOf(), expected);
+          return late.broadcast;
+        }).then((hasKey) => broadcastSettingsUpdated(hasKey));
+      void write.then(settle, settle).catch(() => undefined);
+      return {
+        response: { ok: false, error: "BYOK_STATE_UNCERTAIN", message: BYOK_STATE_UNCERTAIN_MESSAGE },
+        broadcast: true,
+      };
+    }
+
+    // 4. Confirm the real key state (still inside the lock, marker still held).
+    return await finalizeByokOp(id, op, await writeFailureOf(), expected);
+  } finally {
+    if (releaseMarker) activeByokOps.delete(id);
+  }
+}
+
+/**
+ * v1.2 removed the replies dimension: a pre-v1.2 BYOK entry may still hold a
+ * TwitterAPI.io key that nothing reads any more. Rewrites the entry without
+ * the legacy fields through the SAME critical section as a popup save (record,
+ * write, raw read-back that requires exactly the current fields — or, when
+ * only legacy data was stored, that the whole entry is gone). The decision is
+ * taken inside the lock, so a concurrent popup save can never be overwritten
+ * with stale values, and the Gemini key / model are kept byte-for-byte.
+ * Returns null when there was nothing to purge.
+ */
+export async function purgeLegacyByokFields(): Promise<RuntimeResponse | null> {
+  const result = await withModeLock(async (): Promise<ByokLockedResult | null> => {
+    const entry = await readByokStorageEntry();
+    if (entry.state !== "present" || !byokEntryHasLegacyFields(entry)) return null;
+    const submission = normalizeByokSubmission(sanitizeByokSecrets(entry.raw));
+    if (!submission.ok) return null;
+    return byokKeyChangeLocked(
+      "save",
+      submission.secrets,
+      submission.clear ? null : submission.secrets
+    );
+  });
+  return result ? settleByokOp(result) : null;
 }
 
 /** SAVE_BYOK_SECRETS: validated payload from the trusted popup. */
@@ -1222,7 +1260,6 @@ export async function handleRuntimeMessage(
       ? handleSaveByokSecrets({
           geminiApiKey: request.geminiApiKey,
           geminiModel: request.geminiModel,
-          twitterApiIoKey: request.twitterApiIoKey,
         })
       : handleClearByokSecrets();
   }
@@ -1262,21 +1299,15 @@ function enforceTrustedLocalStorageOnInit(): void {
 export function initBackgroundListeners(): void {
   if (typeof chrome === "undefined" || !chrome.runtime) return;
 
-  enforceTrustedLocalStorageOnInit();
-  void purgeLegacyOwnerTokens();
-  void refreshActionBadgeFromStorage();
-
-  chrome.runtime.onInstalled?.addListener(() => {
+  const runMaintenance = () => {
     enforceTrustedLocalStorageOnInit();
     void purgeLegacyOwnerTokens();
+    void purgeLegacyByokFields().catch(() => undefined);
     void refreshActionBadgeFromStorage();
-  });
-
-  chrome.runtime.onStartup?.addListener(() => {
-    enforceTrustedLocalStorageOnInit();
-    void purgeLegacyOwnerTokens();
-    void refreshActionBadgeFromStorage();
-  });
+  };
+  runMaintenance();
+  chrome.runtime.onInstalled?.addListener(runMaintenance);
+  chrome.runtime.onStartup?.addListener(runMaintenance);
 
   // Any change of the BYOK key (from any extension page) invalidates in-progress
   // public lookups and is pushed to open X tabs.

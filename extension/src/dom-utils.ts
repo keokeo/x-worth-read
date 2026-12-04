@@ -626,25 +626,6 @@ export function formatCompactCount(n: number | null | undefined): string {
   return String(Math.round(n));
 }
 
-/**
- * Pure local pre-screen hint derived solely from visible DOM metrics.
- */
-export function computeLocalPreScreenHint(metrics: VisibleDomMetrics): string | null {
-  if (
-    metrics.bookmarkToLikeRatio !== null &&
-    metrics.likes !== null &&
-    metrics.likes >= 20
-  ) {
-    if (metrics.bookmarkToLikeRatio >= 1.6) {
-      return `高藏赞比 ${metrics.bookmarkToLikeRatio.toFixed(1)}x`;
-    }
-    if (metrics.bookmarkToLikeRatio >= 1.0) {
-      return `藏/赞 ${metrics.bookmarkToLikeRatio.toFixed(1)}x`;
-    }
-  }
-  return null;
-}
-
 export interface TagMatchStatus {
   blockedMatched: string[];
   followedMatched: string[];
@@ -1026,14 +1007,9 @@ export function readVisibleDomMetrics(article: Element): VisibleDomMetrics {
     return null;
   };
 
-  const likes = readTestIdCount(["like", "unlike"]);
-  const bookmarks = readTestIdCount(["bookmark", "removeBookmark"]);
-  const replies = readTestIdCount(["reply"]);
-
-  const bookmarkToLikeRatio =
-    likes && likes > 0 && bookmarks !== null
-      ? Math.round((bookmarks / likes) * 100) / 100
-      : null;
-
-  return { likes, bookmarks, replies, bookmarkToLikeRatio };
+  // Display-only counts for the popup queue list; never used for scoring.
+  return {
+    likes: readTestIdCount(["like", "unlike"]),
+    bookmarks: readTestIdCount(["bookmark", "removeBookmark"]),
+  };
 }

@@ -135,7 +135,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     (globalThis as { chrome?: unknown }).chrome = chromeMock;
 
     const fakeGemini = "test-byok-gemini-secret-123";
-    const fakeTwitter = "test-byok-twitter-secret-456";
 
     // Invalid model name is rejected before write (URL path injection protection)
     expect(sanitizeGeminiModel("../evil/path")).toBeNull();
@@ -146,7 +145,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     const badSave = await saveByokSecrets({
       geminiApiKey: fakeGemini,
       geminiModel: "../../etc/passwd",
-      twitterApiIoKey: "",
     });
     expect(badSave.ok).toBe(false);
     expect(localStore.size).toBe(0);
@@ -156,7 +154,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     const okSave = await saveByokSecrets({
       geminiApiKey: fakeGemini,
       geminiModel: "gemini-2.5-flash",
-      twitterApiIoKey: fakeTwitter,
     });
     expect(okSave.ok).toBe(true);
     expect(localStore.has(BYOK_SECRETS_KEY)).toBe(true);
@@ -167,7 +164,10 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     expect(loaded).toEqual({
       geminiApiKey: fakeGemini,
       geminiModel: "gemini-2.5-flash",
-      twitterApiIoKey: fakeTwitter,
+    });
+    expect(localStore.get(BYOK_SECRETS_KEY)).toEqual({
+      geminiApiKey: fakeGemini,
+      geminiModel: "gemini-2.5-flash",
     });
 
     // Clear removes from local storage completely
@@ -175,7 +175,7 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     expect(localStore.has(BYOK_SECRETS_KEY)).toBe(false);
     const afterClear = await readByokSecrets();
     expect(afterClear.geminiApiKey).toBe("");
-    expect(afterClear.twitterApiIoKey).toBe("");
+    expect(afterClear).not.toHaveProperty("twitterApiIoKey");
     expect(afterClear.geminiModel).toBe(DEFAULT_GEMINI_MODEL);
   });
 
@@ -233,9 +233,10 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     }
   });
 
-  it("executes BYOK direct rating pipeline with header auth, redirect:error, zero apiBaseUrl calls, schema validation, cache & queue sync", async () => {
+  it("executes BYOK direct rating pipeline with header auth, redirect:error, zero apiBaseUrl / twitterapi.io calls, schema validation, cache & queue sync", async () => {
     const tweetId = "2126661354790785099";
     const fakeGemini = "test-byok-gemini-key-alpha";
+    // A not-yet-purged v1.1 entry still holding a TwitterAPI.io key: it must never be used.
     const fakeTwitter = "test-byok-twitter-key-beta";
 
     const { setBadgeText, chromeMock } = createMockChrome(
@@ -322,35 +323,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
           } as unknown as Response;
         }
 
-        if (urlStr.startsWith("https://api.twitterapi.io/")) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              tweets: [
-                {
-                  id: "r1",
-                  text: "感谢分享！",
-                  likeCount: 5,
-                  author: { userName: "water_user" },
-                },
-                {
-                  id: "r2",
-                  text: "我自己补充一下环境版本信息。",
-                  likeCount: 10,
-                  author: { userName: "author_one" },
-                },
-                {
-                  id: "r3",
-                  text: "实测 L4 在同样 batch size 下显存占用比文中高 12%，建议加 fp16 参数。",
-                  likeCount: 28,
-                  author: { userName: "real_engineer" },
-                },
-              ],
-            }),
-          } as unknown as Response;
-        }
-
         if (urlStr.startsWith("https://generativelanguage.googleapis.com/")) {
           return {
             ok: true,
@@ -364,14 +336,9 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
                         text: JSON.stringify({
                           grade: "S",
                           total_score: 90,
-                          breakdown: {
-                            content_45: 43,
-                            replies_35: 28,
-                            metrics_20: 19,
-                          },
+                          breakdown: { evidence: 36, density: 32, honesty: 22 },
                           tags: ["硬核实测", "GPU"],
                           verdict: "一手压测数据翔实，参数可复现。",
-                          reply_sentiment: "评论区有工程师补充显存与 fp16 实测细节。",
                           unique_value: "直接看账单表与启动命令即可避坑。",
                         }),
                       },
@@ -390,37 +357,47 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     const res = await handleRateTweet(tweetId, mockFetch as typeof fetch);
     expect(res.ok).toBe(true);
 
-    // 1. NEVER requested apiBaseUrl (x-worth-read.vercel.app)
-    expect(calls.length).toBe(3);
+    // 1. NEVER requested apiBaseUrl (x-worth-read.vercel.app) nor twitterapi.io
+    expect(calls.length).toBe(2);
     for (const c of calls) {
       expect(c.url).not.toContain("x-worth-read.vercel.app");
+      expect(c.url).not.toContain("twitterapi");
       expect(c.url).not.toContain(fakeGemini);
       expect(c.url).not.toContain(fakeTwitter);
       expect(c.url).not.toContain("key=");
+      expect(JSON.stringify(c.headers)).not.toContain(fakeTwitter);
+      expect(c.body ?? "").not.toContain(fakeTwitter);
       expect(c.redirect).toBe("error");
     }
 
     // 2. Correct endpoints & header-only auth
     expect(calls[0].url).toBe(`https://api.fxtwitter.com/i/status/${tweetId}`);
     expect(calls[1].url).toBe(
-      `https://api.twitterapi.io/twitter/tweet/replies?tweetId=${tweetId}`
-    );
-    expect(calls[1].headers["X-API-Key"]).toBe(fakeTwitter);
-    expect(calls[2].url).toBe(
       "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
     );
-    expect(calls[2].headers["x-goog-api-key"]).toBe(fakeGemini);
+    expect(calls[1].headers["x-goog-api-key"]).toBe(fakeGemini);
+    // The model payload carries no replies data or reply-scoring instructions.
+    // Cold-start fairness: no engagement numbers / ratios and no author ever reach the model.
+    for (const banned of [
+      "top_replies_sample", "replies_source", "water_reply_count", "reply_sentiment", "评论",
+      '"likes"', '"bookmarks"', '"views"', '"retweets"', '"replies"', "bookmark_to_like", "engagement_rate",
+      "author_one", '"metrics"',
+    ]) {
+      expect(calls[1].body).not.toContain(banned);
+    }
 
-    // 3. Validated RatingRecord & local water-reply filtering verified
+    // 3. Validated current-scale RatingRecord
     if (res.ok && "rating" in res) {
       expect(res.cached).toBe(false);
       expect(res.rating.tweet_id).toBe(tweetId);
-      expect(res.rating.grade).toBe("S");
-      expect(res.rating.total_score).toBe(90);
+      expect(res.rating).toMatchObject({
+        scoring_version: 2,
+        grade: "S",
+        total_score: 90,
+        breakdown: { content: 90, parts: { evidence: 36, density: 32, honesty: 22 } },
+      });
       expect(res.rating.model).toBe("gemini-2.5-flash");
-      expect(res.rating.replies_source).toBe("twitterapi.io");
-      expect(res.rating.water_reply_count).toBe(1);
-      expect(res.rating.substantive_reply_count).toBe(1);
+      expect(res.rating).not.toHaveProperty("replies_source");
     }
 
     // 4. Memory cache hit works immediately (0 network calls on batch lookup)
@@ -448,7 +425,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
         [BYOK_SECRETS_KEY]: {
           geminiApiKey: fakeGemini,
           geminiModel: "gemini-2.5-flash",
-          twitterApiIoKey: "",
         },
       }
     );
@@ -586,9 +562,18 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     const res = await handleRateTweet(tweetId, backendFetch as typeof fetch);
     expect(res.ok).toBe(true);
     expect(calledUrl).toBe("https://x-worth-read.vercel.app/api/rate");
+    // The pre-v1.2 backend (v1 scale) is converted: round(36×100/45) = 80 → 80 A.
+    if (res.ok && "rating" in res) {
+      expect(res.rating).toMatchObject({
+        scoring_version: 2,
+        breakdown: { content: 80, parts: null },
+        total_score: 80,
+        grade: "A",
+      });
+    }
   });
 
-  it("rejects short tweets, Blue-V long posts, and quote-tweets of articles with NOT_LONG_FORM in BYOK mode without calling Gemini or TwitterAPI.io", async () => {
+  it("rejects short tweets, Blue-V long posts, and quote-tweets of articles with NOT_LONG_FORM in BYOK mode without calling Gemini", async () => {
     const { chromeMock } = createMockChrome(
       {},
       {
@@ -737,7 +722,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     const saved = await saveByokSecrets({
       geminiApiKey: "test-byok-key-ordered",
       geminiModel: "gemini-2.5-flash",
-      twitterApiIoKey: "",
     });
     expect(saved.ok).toBe(true);
     expect(setAccessLevel).toHaveBeenCalledWith({
@@ -761,7 +745,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
       saveByokSecrets({
         geminiApiKey: "test-byok-must-not-be-written",
         geminiModel: "gemini-2.5-flash",
-        twitterApiIoKey: "",
       })
     ).rejects.toThrow(TRUSTED_STORAGE_UNAVAILABLE_MESSAGE);
     expect(noApiChrome.storage.local.set).not.toHaveBeenCalled();
@@ -779,7 +762,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
       saveByokSecrets({
         geminiApiKey: "test-byok-must-not-write-on-reject",
         geminiModel: "gemini-2.5-flash",
-        twitterApiIoKey: "",
       })
     ).rejects.toThrow(TRUSTED_STORAGE_LOCK_FAILED_MESSAGE);
     expect(rejectingAccess).toHaveBeenCalledWith({
@@ -803,7 +785,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
       saveByokSecrets({
         geminiApiKey: "test-byok-must-not-write-on-sync-throw",
         geminiModel: "gemini-2.5-flash",
-        twitterApiIoKey: "",
       })
     ).rejects.toThrow(TRUSTED_STORAGE_LOCK_FAILED_MESSAGE);
     expect(syncChrome.storage.local.set).not.toHaveBeenCalled();
@@ -824,7 +805,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
         [BYOK_SECRETS_KEY]: {
           geminiApiKey: "test-byok-privacy-key",
           geminiModel: "gemini-2.5-flash",
-          twitterApiIoKey: "",
         },
       }
     );
@@ -843,16 +823,16 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     const validRaw = {
       grade: "A",
       total_score: 82,
-      breakdown: { content_45: 37, replies_35: 27, metrics_20: 18 },
+      breakdown: { evidence: 33, density: 29, honesty: 20 },
       tags: ["实战复盘", "出海"],
       verdict: "有真实业务数据支撑，值得花 5 分钟通读。",
-      reply_sentiment: "样本评论稀疏/未展开，按中性保守分处理。",
       unique_value: "可直接复用文末的定价对比表。",
     };
 
     // Valid complete payload succeeds
-    expect(validateAndNormalizeByokModelOutput(validRaw, true)).toEqual({
+    expect(validateAndNormalizeByokModelOutput(validRaw)).toEqual({
       ...validRaw,
+      breakdown: { content: 82, parts: validRaw.breakdown },
       raw_total: 82,
       penalty_total: 0,
       penalties: [],
@@ -865,9 +845,8 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
         ...validRaw,
         grade: "S",
         total_score: 99,
-        breakdown: { content_45: 30, replies_35: 20, metrics_20: 10 },
-      },
-      true
+        breakdown: { evidence: 24, density: 21, honesty: 15 },
+      }
     );
     expect(inconsistent.total_score).toBe(60);
     expect(inconsistent.grade).toBe("B");
@@ -877,9 +856,8 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
           ...validRaw,
           grade: "A",
           total_score: 50,
-          breakdown: { content_45: 20, replies_35: 20, metrics_20: 10 },
-        },
-        true
+          breakdown: { evidence: 20, density: 18, honesty: 12 },
+        }
       ).grade
     ).toBe("C");
 
@@ -899,32 +877,41 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
       { label: "empty verdict", payload: { ...validRaw, verdict: "   " } },
       { label: "missing breakdown", payload: { ...validRaw, breakdown: undefined } },
       {
-        label: "out-of-range content_45",
-        payload: {
-          ...validRaw,
-          breakdown: { content_45: 60, replies_35: 20, metrics_20: 10 },
-        },
+        label: "out-of-range evidence",
+        payload: { ...validRaw, breakdown: { evidence: 41, density: 29, honesty: 20 } },
       },
       {
-        label: "missing replies_35",
-        payload: {
-          ...validRaw,
-          breakdown: { content_45: 35, metrics_20: 15 },
-        },
+        label: "out-of-range honesty",
+        payload: { ...validRaw, breakdown: { evidence: 33, density: 29, honesty: 26 } },
+      },
+      {
+        label: "missing honesty",
+        payload: { ...validRaw, breakdown: { evidence: 33, density: 29 } },
+      },
+      {
+        label: "old-scale (v1.1) breakdown",
+        payload: { ...validRaw, breakdown: { content_45: 35, replies_35: 20, metrics_20: 15 } },
+      },
+      {
+        label: "dropped engagement dimension (80 + 20 draft)",
+        payload: { ...validRaw, breakdown: { content: 64, metrics: 18 } },
+      },
+      {
+        label: "extra metrics key next to the sub-dimensions",
+        payload: { ...validRaw, breakdown: { evidence: 33, density: 29, honesty: 20, metrics: 18 } },
       },
       { label: "empty tags array", payload: { ...validRaw, tags: [] } },
       { label: "missing tags", payload: { ...validRaw, tags: undefined } },
-      { label: "empty reply_sentiment", payload: { ...validRaw, reply_sentiment: "" } },
       { label: "empty unique_value", payload: { ...validRaw, unique_value: "  " } },
     ];
 
     for (const { label, payload } of invalidPayloads) {
       expect(
-        () => validateAndNormalizeByokModelOutput(payload, true),
+        () => validateAndNormalizeByokModelOutput(payload),
         `Expected rejection for case: ${label}`
       ).toThrowError(ByokInvalidModelOutputError);
       expect(
-        () => validateAndNormalizeByokModelOutput(payload, true),
+        () => validateAndNormalizeByokModelOutput(payload),
         `Expected fixed safe error message for case: ${label}`
       ).toThrowError(BYOK_INVALID_MODEL_OUTPUT_MESSAGE);
     }
@@ -937,7 +924,6 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
         [BYOK_SECRETS_KEY]: {
           geminiApiKey: "test-byok-strict-parse-key",
           geminiModel: "gemini-2.5-flash",
-          twitterApiIoKey: "",
         },
       }
     );

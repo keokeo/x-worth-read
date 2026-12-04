@@ -2,6 +2,8 @@ import type { RatingRecord } from "./types";
 import {
   ACTION_LABELS,
   GRADE_COLORS,
+  breakdownBars,
+  formatBreakdown,
   formatPenaltySummary,
 } from "../../web/src/shared/scoring";
 
@@ -197,10 +199,9 @@ export function computeRatingCardLayout(
 
   const action = ACTION_LABELS[rating.grade] ?? ACTION_LABELS.B;
   const headline = `${action} · ${rating.total_score}/100`;
-  const penaltyTotal = rating.penalty_total ?? 0;
+  const penaltyTotal = rating.penalty_total;
   const subtitle =
-    `正文 ${rating.breakdown.content_45}/45 · 评论 ${rating.breakdown.replies_35}/35 · 互动 ${rating.breakdown.metrics_20}/20` +
-    (penaltyTotal < 0 ? ` · 毒点 ${penaltyTotal}` : "");
+    formatBreakdown(rating.breakdown) + (penaltyTotal < 0 ? ` · 毒点 ${penaltyTotal}` : "");
 
   const blocks: CardBox[] = [];
   let y = card.y + M.accentH + M.innerPad;
@@ -214,7 +215,7 @@ export function computeRatingCardLayout(
   const header = take(M.headerH, 14);
   const bars = take(M.barsH, 14);
 
-  const penaltySummary = formatPenaltySummary(rating.penalties ?? []);
+  const penaltySummary = formatPenaltySummary(rating.penalties);
   let penalty: RatingCardLayout["penalty"] = null;
   if (penaltySummary) {
     const lines = wrapTextLines(
@@ -239,7 +240,6 @@ export function computeRatingCardLayout(
   const rows = (
     [
       ["定性：", rating.verdict],
-      ["评论风向：", rating.reply_sentiment],
       ["干货/读法：", rating.unique_value],
     ] as const
   ).map(([prefix, body]) => {
@@ -378,16 +378,17 @@ export async function renderRatingCardPng(rating: RatingRecord): Promise<Blob> {
     tagRightX = tx - 6;
   }
 
-  // 2. Three mini progress bars
+  // 2. Pure-content bars (sub-dimensions from shared CONTENT_RUBRIC)
   const barsY = layout.bars.y;
   const barsH = layout.bars.h;
   const barGap = 10;
-  const barW = (contentW - barGap * 2) / 3;
-  const bars = [
-    { label: "正文含金量", val: rating.breakdown.content_45, max: 45, color: palette.accent },
-    { label: "评论风向", val: rating.breakdown.replies_35, max: 35, color: "#D97706" },
-    { label: "互动比值", val: rating.breakdown.metrics_20, max: 20, color: "#2563EB" },
-  ];
+  const bars = breakdownBars(rating.breakdown).map((bar) => ({
+    label: bar.label,
+    val: bar.value,
+    max: bar.max,
+    color: palette.accent,
+  }));
+  const barW = (contentW - barGap * (bars.length - 1)) / bars.length;
 
   bars.forEach((b, idx) => {
     const bx = leftX + idx * (barW + barGap);
@@ -460,7 +461,6 @@ export async function renderRatingCardPng(rating: RatingRecord): Promise<Blob> {
 
   const metricsSummary = [
     `约 ${rating.estimated_read_mins} 分钟 (${formatCharLen(rating.char_len)})`,
-    `藏/赞 ${rating.metrics.bookmark_to_like_ratio.toFixed(2)}`,
     `曝光 ${formatCompact(rating.metrics.views)}`,
     `赞 ${formatCompact(rating.metrics.likes)} · 藏 ${formatCompact(rating.metrics.bookmarks)}`,
   ].join("   ·   ");
@@ -470,10 +470,9 @@ export async function renderRatingCardPng(rating: RatingRecord): Promise<Blob> {
   ctx.textBaseline = "middle";
   ctx.fillText(metricsSummary, leftX + 12, metricsY + metricsStripH / 2 + 0.5);
 
-  // 5. Three color-coded verdict callout rows
+  // 5. Color-coded verdict callout rows (定性 / 干货)
   const rowStyles = [
     { bg: "#F8FAFC", border: "#0F172A" },
-    { bg: "#FFFBEB", border: "#D97706" },
     { bg: "#ECFDF5", border: "#059669" },
   ];
   layout.rows.forEach((row, rowIdx) => {
@@ -526,11 +525,7 @@ export async function renderRatingCardPng(rating: RatingRecord): Promise<Blob> {
   ctx.font = `600 11.5px ${FONT_FAMILY}`;
   ctx.fillStyle = "#94A3B8";
   ctx.textAlign = "right";
-  const rightMeta =
-    rating.replies_source === "unavailable"
-      ? "评论源未配置·保守分"
-      : "正文45% + 评论35% + 互动20%";
-  ctx.fillText(rightMeta, leftX + contentW, cursorY);
+  ctx.fillText("100% 纯正文评分", leftX + contentW, cursorY);
 
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((blob) => {

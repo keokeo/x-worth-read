@@ -4,17 +4,15 @@
  * 后端专属的错误类型适配与持久化守卫，避免两份逻辑漂移。
  */
 import {
-  isScoreConsistent,
   normalizeModelRating,
+  resolveRecordScore,
+  SCORING_VERSION,
   type NormalizedModelRating,
 } from "../shared/scoring";
 
 export {
   computeLayer1Metrics,
-  filterWaterReplies,
   gradeFromScore,
-  isWaterReply,
-  stripMentionsAndNoise,
   truncateContentForModel,
 } from "../shared/scoring";
 export type { NormalizedModelRating } from "../shared/scoring";
@@ -41,11 +39,8 @@ export class ModelOutputInvalidError extends Error {
  * - optional `penalties` are deterministically clamped (see normalizePenalties);
  * - total_score / grade are recomputed: clamp(raw_total + penalty_total, 0, 100).
  */
-export function normalizeAndClampModelRating(
-  raw: unknown,
-  options: { repliesUnavailable?: boolean } = {}
-): NormalizedModelRating {
-  return normalizeModelRating(raw, options, () => new ModelOutputInvalidError());
+export function normalizeAndClampModelRating(raw: unknown): NormalizedModelRating {
+  return normalizeModelRating(raw, () => new ModelOutputInvalidError());
 }
 
 /** Placeholder texts the legacy (pre-fix) normalizer fabricated for empty model output. */
@@ -61,26 +56,29 @@ const LEGACY_FABRICATED_TEXTS = new Set([
  */
 export function isPersistableRating(record: {
   is_article?: unknown;
+  scoring_version?: unknown;
   grade?: unknown;
   total_score?: unknown;
   breakdown?: unknown;
   penalties?: unknown;
+  penalty_total?: unknown;
   tags?: unknown;
   verdict?: unknown;
-  reply_sentiment?: unknown;
   unique_value?: unknown;
 }): boolean {
   if (!record || typeof record !== "object") return false;
   if (record.is_article !== true) return false;
-  // total_score === clamp(raw_total + penalty_total, 0, 100), grade derived from
-  // it, raw_total > 0 (rejects degenerate default C/0). Legacy rows without
-  // penalties reduce to the v1.0 rule (total === sum of breakdown).
-  if (!isScoreConsistent(record)) return false;
+  // Only current-scale records are persisted / served (legacy rows are converted
+  // on read first): total_score === clamp(content + penalty_total, 0, 100),
+  // grade derived from it, raw_total > 0 (rejects degenerate default C/0).
+  if (record.scoring_version !== SCORING_VERSION) return false;
+  const score = resolveRecordScore(record);
+  if (!score || score.raw_total <= 0) return false;
   if (!Array.isArray(record.tags) || record.tags.length === 0) return false;
   if (!record.tags.every((t) => typeof t === "string" && t.trim().length > 0)) {
     return false;
   }
-  for (const text of [record.verdict, record.reply_sentiment, record.unique_value]) {
+  for (const text of [record.verdict, record.unique_value]) {
     if (typeof text !== "string" || text.trim().length === 0) return false;
     if (LEGACY_FABRICATED_TEXTS.has(text.trim())) return false;
   }

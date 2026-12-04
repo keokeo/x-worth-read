@@ -68,6 +68,42 @@ export function isUpstreamTimeoutError(err: unknown): boolean {
   return name === "TimeoutError" || name === "AbortError";
 }
 
+/**
+ * Outbound allowlist (fail closed): the backend only ever talks to FxTwitter and
+ * the Gemini endpoints (Vertex AI / AI Studio), over HTTPS. Anything else —
+ * including the removed twitterapi.io replies source — is refused before any
+ * network I/O.
+ */
+export const ALLOWED_UPSTREAM_HOSTS: ReadonlySet<string> = new Set([
+  "api.fxtwitter.com",
+  "aiplatform.googleapis.com",
+  "generativelanguage.googleapis.com",
+]);
+
+export class UpstreamHostNotAllowedError extends Error {
+  readonly code = "UPSTREAM_HOST_NOT_ALLOWED";
+
+  constructor() {
+    super("Upstream host is not allowlisted");
+    this.name = "UpstreamHostNotAllowedError";
+  }
+}
+
+export function isAllowedUpstreamUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      parsed.port === "" &&
+      ALLOWED_UPSTREAM_HOSTS.has(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export interface ProxyFetchOptions {
   method?: string;
   headers?: Record<string, string>;
@@ -78,6 +114,7 @@ export interface ProxyFetchOptions {
 
 /**
  * Outbound HTTP helper that:
+ * - Refuses any host outside ALLOWED_UPSTREAM_HOSTS (https only) before network I/O
  * - Automatically routes through HTTPS_PROXY/HTTP_PROXY when configured
  * - Strictly enforces redirect: "error" to prevent credential exfiltration and redirect SSRF
  * - Rejects any 3xx response defensively
@@ -86,6 +123,9 @@ export async function proxyFetch(
   url: string,
   options: ProxyFetchOptions = {}
 ): Promise<Response> {
+  if (!isAllowedUpstreamUrl(url)) {
+    throw new UpstreamHostNotAllowedError();
+  }
   const proxyUrl = getConfiguredProxyUrl();
   const timeoutMs = options.timeoutMs ?? 20_000;
   const fetchFn = options.fetchImpl ?? undiciFetch;

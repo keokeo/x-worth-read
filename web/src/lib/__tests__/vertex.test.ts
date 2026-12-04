@@ -9,7 +9,6 @@ import {
   rateOrGetCachedTweet,
 } from "../rate-service";
 import { buildIpQuotaKey, GLOBAL_ANON_QUOTA_KEY, getDayKey } from "../ratelimit";
-import type { RepliesProvider } from "../replies";
 import {
   MIN_MODEL_ATTEMPT_MS,
   MODEL_CALL_TIMEOUT_MS,
@@ -51,25 +50,6 @@ function makeSampleArgs() {
   const tweet = makeSampleTweet();
   return {
     tweet,
-    metrics: {
-      ...tweet.metrics,
-      char_len: tweet.content.length,
-      estimated_read_mins: 2,
-      bookmark_to_like_ratio: 2.13,
-      reply_to_like_ratio: 0.12,
-      engagement_rate_pct: 2.57,
-    },
-    repliesResult: {
-      source: "unavailable" as const,
-      reason: "mock",
-      replies: [],
-    },
-    filteredReplies: {
-      substantive_replies: [],
-      water_reply_count: 0,
-      author_self_reply_count: 0,
-      substantive_reply_count: 0,
-    },
   };
 }
 
@@ -86,10 +66,9 @@ function makeOkModelResponse(overrides: Record<string, unknown> = {}) {
                 text: JSON.stringify({
                   grade: "S",
                   total_score: 88,
-                  breakdown: { content_45: 42, replies_35: 27, metrics_20: 19 },
+                  breakdown: { evidence: 35, density: 31, honesty: 22 },
                   tags: ["硬核实测", "成本对比"],
                   verdict: "一手压测数据翔实，结论可复现。",
-                  reply_sentiment: "样本评论稀疏/未展开。",
                   unique_value: "给出了清晰成本测算与命令。",
                   ...overrides,
                 }),
@@ -174,6 +153,20 @@ describe("vertex.ts dual-mode provider (Vertex AI & Google AI Studio)", () => {
     };
     expect(parsedBody.generationConfig?.responseMimeType).toBe("application/json");
     expect(parsedBody.generationConfig?.thinkingConfig).toBeUndefined();
+
+    // Cold-start fairness: the model sees only title + body (no engagement, replies or author).
+    const userText = (parsedBody as { contents?: Array<{ parts?: Array<{ text?: string }> }> })
+      .contents?.[0]?.parts?.[0]?.text ?? "";
+    expect(Object.keys(JSON.parse(userText)).sort()).toEqual([
+      "content",
+      "content_truncated",
+      "estimated_read_mins",
+      "full_char_len",
+      "title",
+    ]);
+    for (const banned of ['"likes"', '"bookmarks"', '"views"', '"retweets"', '"replies"', "ratio", "engagement", "tester"]) {
+      expect(userText).not.toContain(banned);
+    }
   });
 
   it("respects GEMINI_MODEL over VERTEX_MODEL in Google AI Studio mode and falls back to VERTEX_MODEL when GEMINI_MODEL is unset", async () => {
@@ -342,7 +335,7 @@ describe("vertex.ts 38s model timeout budget & timeout classification (Vercel ma
         throw new DOMException("The operation was aborted due to timeout", name);
       });
       await expect(
-        proxyFetch("https://example.invalid/model", {
+        proxyFetch("https://generativelanguage.googleapis.com/v1beta/models/m:generateContent", {
           fetchImpl: failing as never,
           timeoutMs: 38_000,
         })
@@ -421,15 +414,7 @@ describe("vertex.ts 38s model timeout budget & timeout classification (Vercel ma
     const now = new Date("2026-12-03T10:00:00Z");
     const dayKey = getDayKey(now);
     const tweetId = "2126661354790785777";
-    const noopReplies: RepliesProvider = {
-      name: "noop",
-      isConfigured: () => false,
-      async fetchReplies() {
-        return { source: "unavailable", reason: "mock", replies: [] };
-      },
-    };
-
-    // Simulated clock: FxTwitter + Replies already consumed 28s of the request.
+    // Simulated clock: FxTwitter already consumed 28s of the request.
     let fakeNow = 1_000_000;
     const budgets: Array<number | undefined> = [];
 
@@ -443,7 +428,6 @@ describe("vertex.ts 38s model timeout budget & timeout classification (Vercel ma
         probeLimit: 15,
         now,
         storage,
-        repliesProvider: noopReplies,
         clock: () => fakeNow,
         deps: {
           fetchTweet: async () => {
@@ -466,7 +450,7 @@ describe("vertex.ts 38s model timeout budget & timeout classification (Vercel ma
       RATE_PIPELINE_BUDGET_MS - DB_FINALIZE_RESERVE_MS - 28_000,
     ]);
     expect(budgets[0]).toBeLessThanOrEqual(MODEL_CALL_TIMEOUT_MS);
-    // 18s FxTwitter + 10s Replies worst case + model budget + DB reserve stays inside 50s
+    // Upstream time spent + model budget + DB reserve stays inside 50s
     expect(28_000 + (budgets[0] ?? 0) + DB_FINALIZE_RESERVE_MS).toBeLessThanOrEqual(50_000);
 
     // Model timeout is refundable: per-IP & global rating quota are rolled back.
@@ -485,7 +469,6 @@ describe("vertex.ts 38s model timeout budget & timeout classification (Vercel ma
       probeLimit: 15,
       now,
       storage,
-      repliesProvider: noopReplies,
       clock: () => fakeNow,
       deps: {
         fetchTweet: async () => ({

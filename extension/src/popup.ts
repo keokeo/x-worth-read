@@ -300,7 +300,7 @@ export function renderQueueItemsDom(
       const gradeColor = (GRADE_STYLE[item.rating.grade] ?? GRADE_STYLE.B).bg;
       verdictEl.style.borderLeftColor = gradeColor;
       card.appendChild(verdictEl);
-      const penaltySummary = formatPenaltySummary(item.rating.penalties ?? []);
+      const penaltySummary = formatPenaltySummary(item.rating.penalties);
       if (penaltySummary) {
         card.appendChild(createEl("div", "q-penalty", `⚠ ${penaltySummary}`));
       }
@@ -446,7 +446,7 @@ async function sendByokRequest(
  * `{ ok: true, acknowledged: true, hasByokKey }` on a confirmed save.
  */
 export function requestSaveByokSecrets(
-  input: { geminiApiKey: string; geminiModel: string; twitterApiIoKey: string },
+  input: { geminiApiKey: string; geminiModel: string },
   send: RuntimeSender = sendRuntimeMessage
 ): Promise<RuntimeResponse> {
   return runByokOpSerially(() =>
@@ -454,7 +454,6 @@ export function requestSaveByokSecrets(
       type: "SAVE_BYOK_SECRETS",
       geminiApiKey: input.geminiApiKey,
       geminiModel: input.geminiModel,
-      twitterApiIoKey: input.twitterApiIoKey,
     })
   );
 }
@@ -470,7 +469,6 @@ export function requestClearByokSecrets(
 export interface ByokFormView {
   geminiApiKey: { value: string };
   geminiModel: { value: string };
-  twitterApiIoKey: { value: string };
   status: { textContent: string | null; style: { color: string } };
 }
 
@@ -516,7 +514,6 @@ export async function submitByokSaveFromForm(
     {
       geminiApiKey: form.geminiApiKey.value,
       geminiModel: validatedModel,
-      twitterApiIoKey: form.twitterApiIoKey.value,
     },
     send
   );
@@ -532,7 +529,7 @@ export async function submitByokSaveFromForm(
  * Clear button: asks the worker to clear the key. Only a confirmed clear
  * (`ok: true`, i.e. the worker read back that the storage entry is gone)
  * empties the inputs and says so; any failure shows the error and keeps every
- * input (TwitterAPI.io key included) untouched.
+ * input untouched.
  */
 export async function submitByokClearFromForm(
   form: ByokFormView,
@@ -547,7 +544,6 @@ export async function submitByokClearFromForm(
   byokFormHoldsUserInput = false;
   form.geminiApiKey.value = "";
   form.geminiModel.value = "";
-  form.twitterApiIoKey.value = "";
   form.status.style.color = STATUS_OK_COLOR;
   form.status.textContent = BYOK_CLEARED_STATUS_TEXT;
   return res;
@@ -578,9 +574,6 @@ function initPopup(): void {
   const byokGeminiModelInput = document.getElementById(
     "byokGeminiModel"
   ) as HTMLInputElement | null;
-  const byokTwitterApiIoKeyInput = document.getElementById(
-    "byokTwitterApiIoKey"
-  ) as HTMLInputElement | null;
   const clearByokBtn = document.getElementById(
     "clearByokBtn"
   ) as HTMLButtonElement | null;
@@ -608,7 +601,6 @@ function initPopup(): void {
     !autoCollectInput ||
     !byokGeminiApiKeyInput ||
     !byokGeminiModelInput ||
-    !byokTwitterApiIoKeyInput ||
     !clearByokBtn ||
     !byokModeBadge ||
     !saveBtn ||
@@ -695,7 +687,6 @@ function initPopup(): void {
   const byokForm: ByokFormView = {
     geminiApiKey: byokGeminiApiKeyInput,
     geminiModel: byokGeminiModelInput,
-    twitterApiIoKey: byokTwitterApiIoKeyInput,
     status: statusEl,
   };
 
@@ -712,7 +703,6 @@ function initPopup(): void {
       secrets.geminiModel === DEFAULT_GEMINI_MODEL && !secrets.geminiApiKey
         ? ""
         : secrets.geminiModel;
-    byokTwitterApiIoKeyInput!.value = secrets.twitterApiIoKey;
     updateByokModeBadge(secrets.geminiApiKey.length > 0);
   }
 

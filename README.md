@@ -1,6 +1,6 @@
 # X WorthRead · X 长文避雷评分插件 & 公开好文榜
 
-> **3 秒定去留**：在 X（Twitter）刷到 **X 长文（X Article）** 前，先看「正文含金量 + 去水评论风向 + 互动比值」三层避雷评分，揪出标题党、二手拼凑与互粉水评，同时不误杀低曝光硬核一手实测（普通推文与蓝 V 长贴不参与评级）。
+> **3 秒定去留**：在 X（Twitter）刷到 **X 长文（X Article）** 前，先看 **100% 纯正文** 的避雷评分（只看标题与正文，不看点赞/收藏/评论，冷门新文与爆款老文同一把尺子），揪出标题党、二手拼凑与 AI 注水，同时不误杀低曝光硬核一手实测（普通推文与蓝 V 长贴不参与评级）。
 
 - **公开体验站（X 好文榜）**：[https://x-worth-read.vercel.app](https://x-worth-read.vercel.app)
 - **固定 Chrome 扩展 ID**：`kbpceplfigpjpddnhflkjilflecghfnj`
@@ -12,12 +12,12 @@
 
 1. **信息流避雷徽章（零 X 额外请求）**
    - 仅识别 X 信息流与阅读页中真正的 **X 长文（X Article）**，自动跳过普通推文、蓝 V 长贴以及仅引用了 X 长文的普通推文；
-   - 本地计算藏赞比初筛提示，并批量防抖查询公共缓存，已评长文直接秒亮 `S 必读 / A 值得读 / B 扫一眼 / C 偏水` 等级徽章。
+   - 批量防抖查询公共缓存，已评长文直接秒亮 `S 必读 / A 值得读 / B 扫一眼 / C 偏水` 等级徽章。
 2. **刷流自动收录待评级队列 & Popup 工作台**
    - 刷 X 信息流时自动把遇到的长文收录至本地 `chrome.storage.local` 待评级队列（绝不自动消耗 AI 额度），扩展图标角标实时显示待评数量；
    - 打开插件 Popup 即可单篇评级、串行批量评级（遇限流/额度不足自动暂停）、查看已评摘要或清空队列。
 3. **Shadow DOM 120 字悬浮避雷卡**
-   - 点击卡片上的「避雷评级」后，以 **Closed Shadow DOM** 渲染隔离样式的悬浮避雷卡，3 秒给出：综合等级 + **行动级判定**（S `值得收藏精读` / A `值得看，抓核心` / B `扫完结论划走` / C `直接跳过，省下时间`）与三项分条（正文 `45` / 去水评论 `35` / 互动比值 `20`）、预计精读时长、**定性判词**、**去水评论风向**与**唯一干货/跳读建议**；
+   - 点击卡片上的「避雷评级」后，以 **Closed Shadow DOM** 渲染隔离样式的悬浮避雷卡，3 秒给出：综合等级 + **行动级判定**（S `值得收藏精读` / A `值得看，抓核心` / B `扫完结论划走` / C `直接跳过，省下时间`）与正文 `/100` 及三个子维度分条（一手实证 `40` / 信息密度 `35` / 逻辑诚实 `25`）、预计精读时长、**定性判词**与**唯一干货/跳读建议**；
    - **毒点扣分警示条（v1.1）**：模型识别出 AI 注水 / 标题党贩卖焦虑 / 软广钩子时，单独列出并在总分中确定性扣除，例如 `毒点扣分 -12：软广钩子(-8) · AI注水(-4)`；无毒点时不占空间。
 4. **本地主题标签过滤**
    - 在插件设置中自定义「关注主题标签」与「屏蔽主题标签」（存 `chrome.storage.sync`），不感兴趣领域的文章会在悬浮卡中轻量灰标提示「非关注领域」。
@@ -26,12 +26,15 @@
 6. **公开「X 好文榜」**
    - Web 端支持按等级（`S/A 精选`、`B/C 避雷反面教材`）、主题标签、评分/收藏排序浏览，并支持直接粘贴任意 X 长文链接在线测评分；卡片同样展示行动级判定与毒点警示条。
 
-### 评分规则（v1.1，Web 后端与扩展 BYOK 共用 `web/src/shared/scoring.ts` 同一份实现）
+### 评分规则（v1.2，Web 后端与扩展 BYOK 共用 `web/src/shared/scoring.ts` 同一份实现）
 
-- 基础分：正文含金量 `0–45`（含**逻辑与诚实度**：主动声明前提/数据边界/局限性加分，幸存者偏差/强行归因/以偏概全扣分）+ 去水评论风向 `0–35` + 互动比值 `0–20`；
+- **100% 纯正文**：正文含金量 `0–100` = 一手实证 `0–40` + 信息密度 `0–35` + 逻辑诚实 `0–25`（主动声明前提/数据边界/局限性加分，幸存者偏差/强行归因/以偏概全扣分）；子维度与满分只在 `CONTENT_RUBRIC` 一处定义；
+- v1.2 起彻底去掉「评论区」与「互动比值」两个维度：新文章刚发出时没有回复、没有互动，这两项没有参考价值；模型输入只有标题与正文（不传任何点赞/收藏/转发/浏览/评论数据，也不传作者），保证冷启动公平；
 - 毒点扣分 `penalties`：`ai_fluff` 单项 `[-15,0]`、`clickbait_anxiety` 单项 `[-10,0]`、`soft_ad` 单项 `[-15,0]`，每类至多 1 条、最多 3 条，合计钳位 `[-30,0]`；
 - `total_score = clamp(基础分 + 毒点合计, 0, 100)`，等级 `S ≥ 85`、`A 75–84`、`B 60–74`、`C < 60`，全部由代码确定性重算，绝不信任模型算术；
-- 旧缓存记录（v1.0，无毒点字段）读取时平滑回退为 `penalties: []` / `penalty_total: 0`，总分与等级保持不变。
+- 旧缓存记录（v1.0 / v1.1 口径，`scoring_version` 为空）读取时确定性换算：`content = round(content_45 × 100 / 45)`、丢弃评论分与互动分，再按新公式重算总分与等级（库里原始数据不改，好文榜按换算后的分排序；旧记录没有子维度，只显示一条正文分）；
+- 兼容已安装的 v1.1 插件：API 记录额外附带旧字段 `content_45 / replies_35 / metrics_20`（由新正文分依次填满，三者之和恰等于 `content`），v1.1 插件按旧公式对账仍然通过且总分一致。
+- 好文榜与悬浮卡仍显示阅读时长和公开的赞/藏数，仅作参考，不参与评分。
 
 ---
 
@@ -42,7 +45,8 @@ X WorthRead 从设计之初坚持 **零账号风控 + 最小权限 + 零凭据�
 - **零爬 X、零碰 Cookie**：插件绝不调用 X 内部 GraphQL，绝不自动翻页/抓取评论，绝不读取或外传用户 X Cookie；仅读取页面 DOM 已渲染的纯数字 `tweet_id` 与公开互动数字。
 - **最小化权限清单**：
   - 零 `<all_urls>`、零 `optional_host_permissions`、零 `cookies` 权限；
-  - `host_permissions` 精确限定为 6 个白名单域名：公开好文榜（`https://x-worth-read.vercel.app/*`）、本地开发回环（`http://localhost:3000/*`、`http://127.0.0.1:3000/*`）、FxTwitter（`https://api.fxtwitter.com/*`）、Google AI Studio（`https://generativelanguage.googleapis.com/*`）与可选评论源（`https://api.twitterapi.io/*`）。
+  - `host_permissions` 精确限定为 5 个白名单域名：公开好文榜（`https://x-worth-read.vercel.app/*`）、本地开发回环（`http://localhost:3000/*`、`http://127.0.0.1:3000/*`）、FxTwitter（`https://api.fxtwitter.com/*`）与 Google AI Studio（`https://generativelanguage.googleapis.com/*`）。
+  - 后端出站同样只允许 `api.fxtwitter.com`、`aiplatform.googleapis.com`、`generativelanguage.googleapis.com`（仅 HTTPS），其余一律在发请求前拒绝。
 - **固定扩展 ID + 严格 CORS**：`manifest.json` 仅包含用于固定扩展 ID（`kbpceplfigpjpddnhflkjilflecghfnj`）的 RSA 公钥，私钥绝不入库；生产后端通过 `ALLOWED_EXTENSION_IDS` 精确放行。
 - **前端 XSS 与隔离防线**：插件源码与构建产物中 **0 处** `innerHTML` / `outerHTML` / `insertAdjacentHTML`，全部使用纯 DOM API（`createElement` / `textContent`）+ Closed Shadow DOM + `event.isTrusted` 校验 + 响应 Schema 强校验。
 - **服务端 SSRF / 限流 / 重定向防线**：严格校验 `tweet_id` 与 `x.com` / `twitter.com` 域名防 SSRF；所有上游出站请求强制 `redirect: "error"` 且 Key 仅通过请求头传递；按可信代理 IP 限流并叠加全站硬上限保护（已缓存文章永远免费秒回）。
@@ -57,7 +61,7 @@ X WorthRead 从设计之初坚持 **零账号风控 + 最小权限 + 零凭据�
 
 最省事：打开好文榜首页 [x-worth-read.vercel.app](https://x-worth-read.vercel.app/#install-guide)，点「下载 Chrome 插件」即可拿到最新发布包，页面上附 4 步安装说明（下载直链由 `web/package.json` 的 version 生成，发版时与 `extension/manifest.json` 同步即可）。
 
-1. 下载发布包 `x-worth-read-extension-v1.1.0.zip`（[GitHub Releases](https://github.com/keokeo/x-worth-read/releases/latest)）并解压，或在本地构建：
+1. 下载发布包 `x-worth-read-extension-v1.2.0.zip`（[GitHub Releases](https://github.com/keokeo/x-worth-read/releases/latest)）并解压，或在本地构建：
    ```bash
    cd extension
    npm install
@@ -77,7 +81,8 @@ X WorthRead 从设计之初坚持 **零账号风控 + 最小权限 + 零凭据�
 如果你不想受公共额度限制，或希望评分请求完全走自己的 API 额度：
 
 1. 点击插件图标 → 切换到 **设置** Tab → 展开 **自带 API Key（BYOK，可选）**；
-2. 填入你的 **Google AI Studio `Gemini API Key`**（可在 [Google AI Studio](https://aistudio.google.com/apikey) 申请），可选填自定义模型名（默认 `gemini-2.5-flash`）与可选 **`TwitterAPI.io Key`**（用于抓取真实评论区去水分析，留空则按中性保守评论分降级）；
+2. 填入你的 **Google AI Studio `Gemini API Key`**（可在 [Google AI Studio](https://aistudio.google.com/apikey) 申请），可选填自定义模型名（默认 `gemini-2.5-flash`）；
+   - v1.2 起不再需要 TwitterAPI.io Key：升级后插件会自动从本机删除旧版保存的 TwitterAPI.io Key（回读确认已删除），Gemini Key 原样保留；
 3. 点击 **保存设置**。
 
 **BYOK 隐私与安全边界**：
@@ -114,7 +119,6 @@ X WorthRead 从设计之初坚持 **零账号风控 + 最小权限 + 零凭据�
 | `GCP_PROJECT_ID` | Vertex 必填 | 你的 GCP Project ID（仅 Vertex 模式需要，必须显式填写） |
 | `VERTEX_MODEL` | 可选 | Vertex 模型名，默认 `gemini-4-hydrogen` |
 | `DATABASE_URL` | 生产推荐 | Neon / Postgres 连接串（留空则仅适合本地 SQLite 开发） |
-| `TWITTERAPI_IO_KEY` | 可选 | 评论区抓取 Key，留空自动按中性保守分优雅降级 |
 | `TRUST_PROXY` | 生产必填 | Vercel 设为 `true` |
 | `TRUSTED_PROXY_HEADER` | 生产必填 | Vercel 设为 `x-forwarded-for` |
 | `TRUSTED_PROXY_HOPS` | 生产推荐 | Vercel 设为 `1` |

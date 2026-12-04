@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  computeLocalPreScreenHint,
   detectLongFormArticleNode,
   evaluateLocalTagFilter,
   extractFeedArticleMeta,
@@ -168,25 +167,6 @@ describe("Extension DOM utilities", () => {
     expect(formatCompactCount(1500)).toBe("1.5K");
     expect(formatCompactCount(21000)).toBe("2.1万");
     expect(formatCompactCount(703)).toBe("703");
-  });
-
-  it("computes local pre-screen bookmark/like hints", () => {
-    expect(
-      computeLocalPreScreenHint({
-        likes: 100,
-        bookmarks: 220,
-        replies: 10,
-        bookmarkToLikeRatio: 2.2,
-      })
-    ).toBe("高藏赞比 2.2x");
-    expect(
-      computeLocalPreScreenHint({
-        likes: 5,
-        bookmarks: 10,
-        replies: 1,
-        bookmarkToLikeRatio: 2.0,
-      })
-    ).toBeNull();
   });
 
   it("evaluates local followed and blocked topic tag filters", () => {
@@ -515,7 +495,8 @@ describe("Extension DOM utilities", () => {
     expect(extractFeedArticleMeta(longPostNode as unknown as Element)).toBeNull();
 
     const metrics = readVisibleDomMetrics(longPostNode as unknown as Element);
-    expect(metrics.bookmarkToLikeRatio).toBe(2);
+    // Display-only public counts (v1.2: no engagement ratio is derived any more).
+    expect(metrics).toEqual({ likes: 350, bookmarks: 700 });
   });
 });
 

@@ -6,12 +6,53 @@
  * 等级阈值、毒点钳位、行动文案、Prompt 只在这里改一处，杜绝两份逻辑漂移。
  *
  * 绝不信任 LLM 算术：模型给出的 total_score / grade / penalty 合计一律丢弃，
- * 由 `computeScore` 基于钳位后的分项与毒点确定性重算。
+ * 由 `computeScore` 基于钳位后的正文子维度与毒点确定性重算。旧口径记录只经
+ * `resolveRecordScore` 读取并确定性换算到当前口径。
  */
 
 export type RatingGrade = "S" | "A" | "B" | "C";
 
+/* ------------------------------------------------------------------ */
+/* 0. 评分口径：100% 纯正文（以后调参只改 CONTENT_RUBRIC 这一处）          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 评分口径版本：
+ * - 1（v1.0 / v1.1，字段缺失或 null）：正文 45 + 去水评论 35 + 互动 20；
+ * - 2（v1.2 起）：100% 纯正文。评论区与互动数据对新文章都没有参考意义（刚发出时
+ *   0 回复、0 互动），两个维度彻底去掉；模型输入里也不含任何互动数据，同一篇文章
+ *   无论刚发布还是爆款老文都按正文含金量稳定打分。
+ */
+export const SCORING_VERSION = 2 as const;
+export type ScoringVersion = typeof SCORING_VERSION;
+
+/** 正文 100 分的子维度（唯一权重常量；各项满分之和必须为 CONTENT_MAX）。 */
+export const CONTENT_RUBRIC = {
+  evidence: { max: 40, label: "一手实证" },
+  density: { max: 35, label: "信息密度" },
+  honesty: { max: 25, label: "逻辑诚实" },
+} as const;
+
+export type ContentPart = keyof typeof CONTENT_RUBRIC;
+export const CONTENT_PARTS = Object.keys(CONTENT_RUBRIC) as ContentPart[];
+export const CONTENT_MAX = 100;
+
+export type ContentParts = Record<ContentPart, number>;
+
+/**
+ * 当前口径分项：content = 子维度之和（0–100）。parts 为 null 仅见于由旧口径记录
+ * 换算而来的记录（旧数据没有子维度）。
+ */
 export interface RatingBreakdown {
+  content: number;
+  parts: ContentParts | null;
+}
+
+/** v1 旧口径量程：只用于旧记录换算与 v1.1 客户端兼容字段，勿用于新评分。 */
+export const LEGACY_V1_WEIGHTS = { content: 45, replies: 35, metrics: 20 } as const;
+
+/** v1 旧口径分项（旧缓存记录 / v1.1 客户端兼容字段）。 */
+export interface LegacyRatingBreakdown {
   content_45: number;
   replies_35: number;
   metrics_20: number;
@@ -160,11 +201,35 @@ function clampInt(value: unknown, min: number, max: number): number {
   return clamp(n, min, max);
 }
 
+function isFiniteInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= min && value <= max;
+}
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 /** `clamp(sum(points), -30, 0)`；入参须为已 normalize 的毒点。 */
 export function computePenaltyTotal(penalties: readonly RatingPenalty[]): number {
   let sum = 0;
   for (const p of penalties) sum += p.points;
   return clamp(sum, PENALTY_TOTAL_FLOOR, 0);
+}
+
+/** 子维度严格校验：必须恰好是各自量程内的有限数，否则 null（不静默钳位）。 */
+function readContentParts(raw: unknown): ContentParts | null {
+  if (!isPlainObject(raw)) return null;
+  const parts = {} as ContentParts;
+  for (const key of CONTENT_PARTS) {
+    const v = raw[key];
+    if (!isFiniteInRange(v, 0, CONTENT_RUBRIC[key].max)) return null;
+    parts[key] = Math.round(v);
+  }
+  return parts;
+}
+
+function sumParts(parts: ContentParts): number {
+  return CONTENT_PARTS.reduce((s, k) => s + parts[k], 0);
 }
 
 export interface ScoreResult {
@@ -176,27 +241,28 @@ export interface ScoreResult {
 }
 
 /**
- * 唯一的总分 / 等级算法：
- *   raw_total     = clamp(content_45,0,45) + clamp(replies_35,0,35) + clamp(metrics_20,0,20)
+ * 唯一的总分 / 等级算法（当前口径 v2，100% 纯正文）：
+ *   content       = sum(parts)（有子维度时）| clamp(content, 0, 100)（旧记录换算，无子维度）
+ *   raw_total     = clamp(content, 0, 100)
  *   penalty_total = clamp(sum(points), -30, 0)
  *   total_score   = clamp(raw_total + penalty_total, 0, 100)
  *   grade         = S >= 85 | A 75–84 | B 60–74 | C < 60
  */
 export function computeScore(
-  breakdown: Partial<RatingBreakdown>,
+  breakdown: { content?: unknown; parts?: ContentParts | null },
   penalties: readonly RatingPenalty[] = []
 ): ScoreResult {
-  const clean: RatingBreakdown = {
-    content_45: clampInt(breakdown.content_45, 0, 45),
-    replies_35: clampInt(breakdown.replies_35, 0, 35),
-    metrics_20: clampInt(breakdown.metrics_20, 0, 20),
-  };
-  const rawTotal = clean.content_45 + clean.replies_35 + clean.metrics_20;
+  const parts = breakdown.parts
+    ? (Object.fromEntries(
+        CONTENT_PARTS.map((k) => [k, clampInt(breakdown.parts![k], 0, CONTENT_RUBRIC[k].max)])
+      ) as ContentParts)
+    : null;
+  const content = parts ? sumParts(parts) : clampInt(breakdown.content, 0, CONTENT_MAX);
   const penaltyTotal = computePenaltyTotal(penalties);
-  const totalScore = clamp(rawTotal + penaltyTotal, 0, 100);
+  const totalScore = clamp(content + penaltyTotal, 0, 100);
   return {
-    breakdown: clean,
-    raw_total: rawTotal,
+    breakdown: { content, parts },
+    raw_total: content,
     penalty_total: penaltyTotal,
     total_score: totalScore,
     grade: gradeFromScore(totalScore),
@@ -215,15 +281,138 @@ export function formatPenaltySummary(
   return `毒点扣分 ${computePenaltyTotal(penalties)}：${items}`;
 }
 
+/** 好文榜 / 悬浮卡 / PNG 图卡统一的分项条：有子维度给三条，旧记录换算的只给一条正文。 */
+export function breakdownBars(b: RatingBreakdown): Array<{ label: string; value: number; max: number }> {
+  if (!b.parts) return [{ label: "正文", value: b.content, max: CONTENT_MAX }];
+  const parts = b.parts;
+  return CONTENT_PARTS.map((k) => ({
+    label: CONTENT_RUBRIC[k].label,
+    value: parts[k],
+    max: CONTENT_RUBRIC[k].max,
+  }));
+}
+
+/** `正文 72/100（一手实证 30/40 · 信息密度 25/35 · 逻辑诚实 17/25）` */
+export function formatBreakdown(b: RatingBreakdown): string {
+  const head = `正文 ${b.content}/${CONTENT_MAX}`;
+  if (!b.parts) return head;
+  return `${head}（${breakdownBars(b)
+    .map((bar) => `${bar.label} ${bar.value}/${bar.max}`)
+    .join(" · ")}）`;
+}
+
+/** `100% 纯正文：一手实证 40 + 信息密度 35 + 逻辑诚实 25` */
+export const WEIGHTS_SUMMARY = `100% 纯正文：${CONTENT_PARTS.map(
+  (k) => `${CONTENT_RUBRIC[k].label} ${CONTENT_RUBRIC[k].max}`
+).join(" + ")}`;
+
 /* ------------------------------------------------------------------ */
-/* 3. 模型输出严格校验 + 确定性重算                                       */
+/* 3. 旧口径（v1）换算与 v1.1 客户端兼容                                  */
+/* ------------------------------------------------------------------ */
+
+/** 旧正文分确定性换算到 100 分制：`round(content_45 × 100 / 45)`（45→100、22→49、0→0）。 */
+export function convertLegacyContent(content45: number): number {
+  const c = clampInt(content45, 0, LEGACY_V1_WEIGHTS.content);
+  return Math.round((c * CONTENT_MAX) / LEGACY_V1_WEIGHTS.content);
+}
+
+/**
+ * 把当前正文分拆成 v1.1 客户端能严格对账的旧字段（只用于 API 兼容 / 回滚安全的旧列）：
+ * 按「正文 45 → 评论 35 → 互动 20」依次填满，保证三者之和恰等于 content 且各自不越界。
+ */
+export function toLegacyBreakdown(b: RatingBreakdown): LegacyRatingBreakdown {
+  const content = computeScore(b).breakdown.content;
+  const content45 = Math.min(LEGACY_V1_WEIGHTS.content, content);
+  const replies35 = Math.min(LEGACY_V1_WEIGHTS.replies, content - content45);
+  return { content_45: content45, replies_35: replies35, metrics_20: content - content45 - replies35 };
+}
+
+/**
+ * v1.1 客户端必填的评论字段：给固定说明文案，不再有任何评论数据。
+ * reply_sentiment 同时是 DB 里 v1.2 行的标记（见 db.ts rowToRecord），文案勿改。
+ */
+export const LEGACY_V11_REPLY_FIELDS = {
+  reply_sentiment: "v1.2 起改为纯正文评分，不再评估评论区与互动",
+  replies_source: "unavailable",
+  replies_notice: null,
+  water_reply_count: 0,
+  substantive_reply_count: 0,
+} as const;
+
+export interface ResolvedScore extends ScoreResult {
+  penalties: RatingPenalty[];
+}
+
+/**
+ * 已存储 / 已收到记录的唯一读取入口（DB 读出、扩展校验后端响应与本地缓存共用）：
+ * 对账通过则返回**当前口径**的分数，否则 null（被篡改 / 越界 / 未知口径一律不信任）。
+ *
+ * - `scoring_version === 2`：`breakdown.content` 为 0–100 有限数；`breakdown.parts`
+ *   为 null/缺失（旧记录换算）或三项均在量程内且之和等于 content；total_score / grade
+ *   （及存在时的 penalty_total）必须等于 computeScore 重算值；
+ * - 缺失 / null（v1）：`breakdown.content_45 / replies_35 / metrics_20` 量程内；
+ *   带 penalties / penalty_total 键（v1.1）时须按旧公式
+ *   `clamp(c45 + r35 + m20 + penalty_total, 0, 100)` 对账；v1.0（两键皆无）不对账历史总分。
+ *   之后确定性换算：content = round(c45 × 100 / 45)，丢弃评论与互动，按新公式重算；
+ * - 其他版本号（未来口径）→ null（fail closed）。
+ */
+export function resolveRecordScore(record: {
+  scoring_version?: unknown;
+  grade?: unknown;
+  total_score?: unknown;
+  breakdown?: unknown;
+  penalties?: unknown;
+  penalty_total?: unknown;
+}): ResolvedScore | null {
+  if (!isPlainObject(record) || !isPlainObject(record.breakdown)) return null;
+  const b = record.breakdown;
+  const penalties = normalizePenalties(record.penalties);
+  const penaltyTotal = computePenaltyTotal(penalties);
+  if (hasOwn(record, "penalty_total") && record.penalty_total !== penaltyTotal) return null;
+
+  let score: ScoreResult;
+  if (record.scoring_version === SCORING_VERSION) {
+    if (!isFiniteInRange(b.content, 0, CONTENT_MAX)) return null;
+    let parts: ContentParts | null = null;
+    if (b.parts !== null && b.parts !== undefined) {
+      parts = readContentParts(b.parts);
+      if (!parts || sumParts(parts) !== Math.round(b.content)) return null;
+    }
+    score = computeScore({ content: b.content, parts }, penalties);
+    if (record.total_score !== score.total_score || record.grade !== score.grade) return null;
+  } else if (record.scoring_version === undefined || record.scoring_version === null) {
+    if (
+      !isFiniteInRange(b.content_45, 0, LEGACY_V1_WEIGHTS.content) ||
+      !isFiniteInRange(b.replies_35, 0, LEGACY_V1_WEIGHTS.replies) ||
+      !isFiniteInRange(b.metrics_20, 0, LEGACY_V1_WEIGHTS.metrics)
+    ) {
+      return null;
+    }
+    if (hasOwn(record, "penalties") || hasOwn(record, "penalty_total")) {
+      const legacyTotal = clamp(
+        Math.round(b.content_45) + Math.round(b.replies_35) + Math.round(b.metrics_20) + penaltyTotal,
+        0,
+        100
+      );
+      if (record.total_score !== legacyTotal || record.grade !== gradeFromScore(legacyTotal)) {
+        return null;
+      }
+    }
+    score = computeScore({ content: convertLegacyContent(b.content_45), parts: null }, penalties);
+  } else {
+    return null;
+  }
+  return { ...score, penalties };
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. 模型输出严格校验 + 确定性重算                                       */
 /* ------------------------------------------------------------------ */
 
 export interface NormalizedModelRating extends ScoreResult {
   penalties: RatingPenalty[];
   tags: string[];
   verdict: string;
-  reply_sentiment: string;
   unique_value: string;
 }
 
@@ -232,35 +421,24 @@ const KEPT_TAGS = 4;
 const TAG_MAX = 18;
 const TEXT_MAX = 90;
 
-function isFiniteInRange(value: unknown, min: number, max: number): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= min && value <= max;
-}
-
 /**
  * Web 后端（layer1）与扩展 BYOK 共用的同一份模型 JSON 契约：
- * - 必填：grade(S/A/B/C)、total_score(0–100)、breakdown 三项(各自量程内有限数)、
- *   非空 tags、非空 verdict / reply_sentiment / unique_value；缺任何一项 → 抛
- *   `makeError()`（绝不伪造默认 C/0）；
+ * - 必填：grade(S/A/B/C)、total_score(0–100)、breakdown 恰为三项正文子维度（各自量程内
+ *   有限数；旧口径字段 / 超界 / 缺项一律拒绝）、非空 tags、非空 verdict / unique_value；
+ *   缺任何一项 → 抛 `makeError()`（后端 502 并退额度，绝不伪造默认 C/0）；
  * - 可选：penalties（缺失/非法 → []，见 normalizePenalties）；
- * - total_score / grade 由 computeScore 确定性重算，伪造的 "S"/999 无法透出。
+ * - content / total_score / grade 由 computeScore 确定性重算，伪造的 "S"/999 无法透出。
  */
-export function normalizeModelRating(
-  raw: unknown,
-  options: { repliesUnavailable?: boolean },
-  makeError: () => Error
-): NormalizedModelRating {
+export function normalizeModelRating(raw: unknown, makeError: () => Error): NormalizedModelRating {
   if (!isPlainObject(raw)) throw makeError();
   if (!isRatingGrade(raw.grade)) throw makeError();
   if (!isFiniteInRange(raw.total_score, 0, 100)) throw makeError();
   const b = raw.breakdown;
-  if (
-    !isPlainObject(b) ||
-    !isFiniteInRange(b.content_45, 0, 45) ||
-    !isFiniteInRange(b.replies_35, 0, 35) ||
-    !isFiniteInRange(b.metrics_20, 0, 20)
-  ) {
-    throw makeError();
-  }
+  const parts = readContentParts(b);
+  // Exactly the current sub-dimensions: any extra key (old-scale content_45 /
+  // replies_35 / metrics_20, a self-reported total...) means the model answered
+  // in the wrong schema.
+  if (!parts || Object.keys(b as object).length !== CONTENT_PARTS.length) throw makeError();
 
   if (!Array.isArray(raw.tags) || raw.tags.length === 0 || raw.tags.length > MAX_MODEL_TAGS) {
     throw makeError();
@@ -276,49 +454,20 @@ export function normalizeModelRating(
     return value.trim().slice(0, TEXT_MAX);
   };
   const verdict = requireText(raw.verdict);
-  let replySentiment = requireText(raw.reply_sentiment);
   const uniqueValue = requireText(raw.unique_value);
-
-  if (options.repliesUnavailable && !/(未配置|未展开|稀疏|降级|缺失|暂无)/.test(replySentiment)) {
-    replySentiment = `评论源未配置，按保守分处理（${replySentiment.slice(0, 55)}）`;
-  }
 
   const penalties = normalizePenalties(raw.penalties);
   return {
-    ...computeScore(b as Partial<RatingBreakdown>, penalties),
+    ...computeScore({ parts }, penalties),
     penalties,
     tags,
     verdict,
-    reply_sentiment: replySentiment,
     unique_value: uniqueValue,
   };
 }
 
-/**
- * 已存储 / 已收到记录的分数自洽性校验（持久化守卫 + 公开读取守卫共用）：
- * total_score 必须等于 computeScore(breakdown, penalties) 的重算结果，grade 匹配，
- * 且 raw_total > 0（拒绝退化的默认 C/0）。旧记录无 penalties → 等价于 v1.0 规则。
- */
-export function isScoreConsistent(record: {
-  grade?: unknown;
-  total_score?: unknown;
-  breakdown?: unknown;
-  penalties?: unknown;
-}): boolean {
-  if (!isRatingGrade(record.grade) || !isPlainObject(record.breakdown)) return false;
-  const b = record.breakdown;
-  const isInt = (v: unknown, max: number): v is number =>
-    typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= max;
-  if (!isInt(b.content_45, 45) || !isInt(b.replies_35, 35) || !isInt(b.metrics_20, 20)) {
-    return false;
-  }
-  const score = computeScore(b as Partial<RatingBreakdown>, normalizePenalties(record.penalties));
-  if (score.raw_total <= 0) return false;
-  return record.total_score === score.total_score && record.grade === score.grade;
-}
-
 /* ------------------------------------------------------------------ */
-/* 4. Layer 1 确定性指标 + 水评过滤 + 截断                                */
+/* 5. 展示元信息（不参与评分）+ 截断                                      */
 /* ------------------------------------------------------------------ */
 
 export interface RawMetricsInput {
@@ -375,69 +524,6 @@ export function computeLayer1Metrics(content: string, raw: RawMetricsInput): Lay
   };
 }
 
-/** 中英文水评 / 互吹 / 低信息量回复（SPEC：去 @mention 后 <=4 字亦视为水评）。 */
-const WATER_REPLY_EXACT_OR_PHRASE =
-  /^(?:666+|牛[啊呀逼了哇]?|太牛[了啦]?|好牛|真牛|强[啊呀了]?|太强[了啦]?|赞[啊呀了]?|点赞|已赞|收藏[了啦]?|已收藏|先收藏|收藏了慢慢看|收藏吃灰|收藏四连|一键三连|三连|mark[了啦]?|马住|码住|先码|持续关注|已关注|关注了|互关|求回关|回关|互粉|我也要学|学到了|受教了|涨知识了?|非常有帮助|很有帮助|很有启发|太有用了?|干货满满|全是干货|感谢分享|谢谢分享|谢分享|多谢分享|好文|好文章|顶[一个]?|支持[一下]?|求资料|求带|求拉群|滴滴|已私|安排|厉害[了啦]?|绝了|yyds|great\s+post|nice\s+post|good\s+post|awesome\s+post|bookmarked|saved|thanks\s+for\s+sharing|thank\s+you\s+for\s+sharing|thanks|thank\s+you|thx|ty|following|followed|nice|awesome|amazing|fire|gold|helpful|valuable|love\s+this|well\s+said|spot\s+on|100%)[!！。.,，~～\s]*$/i;
-
-const WATER_MUTUAL_PRAISE_SUBSTR =
-  /(?:求回关|互关互粉|收藏四连|感谢大佬分享|持续关注大佬|已关注求回关)/i;
-
-export function stripMentionsAndNoise(text: string): string {
-  return text
-    .replace(/@[A-Za-z0-9_]+/g, " ")
-    .replace(/https?:\/\/\S+/gi, " ")
-    .replace(/[\p{Emoji_Presentation}\p{Extended_Pictographic}]/gu, " ")
-    .replace(/[！!？?。.,，、~～\-_=+()（）【】\[\]<>《》"'“”‘’·•:;：；/\\|]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-export function isWaterReply(text: string): boolean {
-  const stripped = stripMentionsAndNoise(text);
-  if (!stripped) return true;
-  const compact = stripped.replace(/\s+/g, "");
-  if (compact.length <= 4) return true;
-  if (WATER_REPLY_EXACT_OR_PHRASE.test(stripped)) return true;
-  return compact.length <= 16 && WATER_MUTUAL_PRAISE_SUBSTR.test(compact);
-}
-
-export interface ReplyLike {
-  author_handle: string;
-  text: string;
-}
-
-export interface FilteredReplies<R extends ReplyLike> {
-  substantive_replies: R[];
-  water_reply_count: number;
-  author_self_reply_count: number;
-  substantive_reply_count: number;
-}
-
-export function filterWaterReplies<R extends ReplyLike>(
-  replies: readonly R[],
-  authorHandle: string
-): FilteredReplies<R> {
-  const normalizedAuthor = authorHandle.trim().toLowerCase();
-  const substantive: R[] = [];
-  let waterCount = 0;
-  let authorSelfCount = 0;
-  for (const reply of replies) {
-    if (normalizedAuthor && reply.author_handle.trim().toLowerCase() === normalizedAuthor) {
-      authorSelfCount += 1;
-    } else if (isWaterReply(reply.text)) {
-      waterCount += 1;
-    } else {
-      substantive.push(reply);
-    }
-  }
-  return {
-    substantive_replies: substantive,
-    water_reply_count: waterCount,
-    author_self_reply_count: authorSelfCount,
-    substantive_reply_count: substantive.length,
-  };
-}
-
 /** >6000 字按 head 3000 + mid 1500 + tail 1500 截断，控制单篇成本。 */
 export function truncateContentForModel(text: string): { text: string; truncated: boolean } {
   const trimmed = text.trim();
@@ -452,28 +538,53 @@ export function truncateContentForModel(text: string): { text: string; truncated
   };
 }
 
+
+/**
+ * 模型 user payload（Vertex 后端与扩展 BYOK 同一份结构）：**只有正文**——标题、正文、
+ * 字数与阅读时长。绝不传点赞 / 收藏 / 转发 / 浏览 / 评论 / 互动比值，也不传作者，
+ * 保证冷启动公平：同一篇文章刚发布与爆款老文得到同样的评分输入。
+ */
+export function buildModelUserPayload(input: { title: string; content: string }): Record<string, unknown> {
+  const { text, truncated } = truncateContentForModel(input.content);
+  const charLen = input.content.trim().length;
+  return {
+    title: input.title,
+    content_truncated: truncated,
+    full_char_len: charLen,
+    estimated_read_mins: Math.max(1, Math.round(charLen / 550)),
+    content: text,
+  };
+}
+
 /* ------------------------------------------------------------------ */
-/* 5. System Prompt（Vertex 后端与扩展 BYOK 同一份正文）                   */
+/* 6. System Prompt（Vertex 后端与扩展 BYOK 同一份正文）                   */
 /* ------------------------------------------------------------------ */
+
+/** 正文总分参考档：沿用 v1 的 40/30/20 下限（满分 45），按与旧记录相同的换算缩放。 */
+function contentBands(): string {
+  const at = (legacyLow: number) => convertLegacyContent(legacyLow);
+  const [top, mid, low] = [at(40), at(30), at(20)];
+  return [
+    `   - ${top}–${CONTENT_MAX}：作者亲自跑通的一手硬核实测，含具体参数/报错/精确账单/可复现命令或脚本，几乎无注水。`,
+    `   - ${mid}–${top - 1}：有真实经验、真实营收/实盘数据或深刻商业洞察托底（深度思考/商业复盘不强求脚本），但有铺垫、松散或前提限制。`,
+    `   - ${low}–${mid - 1}：二手整理笔记、通用常识科普、工具名录罗列、标题未兑现、或夹带推广/返佣/灰区高风险操作。`,
+    `   - 0–${low - 1}：纯 AI 洗稿空话、情绪鸡汤、硬广软文。`,
+  ].join("\n");
+}
 
 export function buildScoringSystemPrompt(engineRole: string): string {
-  return `你是「X 长文避雷评分插件」的${engineRole}。请对输入的一篇 X 长文独立打分，严禁当「老好人」——高收藏、长字数、多回复都不等于高质量，必须把标题党、标题承诺正文未兑现、二手整理、清单凑字、灰区风险、互粉水评直接揪出来扣分；同时不能因为低曝光/低总赞误杀硬核一手实测。
+  const R = CONTENT_RUBRIC;
+  const range = (k: ContentPart) => `0-${R[k].max}整数`;
+  return `你是「X 长文避雷评分插件」的${engineRole}。请只根据输入的一篇 X 长文的标题与正文独立打分（你拿不到、也不应推测任何点赞/收藏/转发/浏览等数据——热度不等于质量，冷门新文同样可能是神文），严禁当「老好人」：长字数不等于高质量，必须把标题党、标题承诺正文未兑现、二手整理、清单凑字、灰区风险直接揪出来扣分；同时不能误杀硬核一手实测。
 
-【三层防骗评分量表（基础分满分 100）】
-1. 正文含金量（0–45 分）：
-   - 40–45：作者亲自跑通的一手硬核实测，含具体参数/报错/精确账单/可复现命令或脚本，几乎无注水。
-   - 30–39：有真实经验、真实营收/实盘数据或深刻商业洞察托底（深度思考/商业复盘不强求脚本），但有铺垫、松散或前提限制。
-   - 20–29：二手整理笔记、通用常识科普、工具名录罗列、标题未兑现、或夹带推广/返佣/灰区高风险操作。
-   - 0–19：纯 AI 洗稿空话、情绪鸡汤、硬广软文。
-   - 【逻辑与诚实度】正文分必须同时看论证是否诚实：主动声明适用前提、样本/数据边界与局限性的作者（含非技术类的商业、营销、方法论实操复盘）在同档内给高分；明显幸存者偏差、强行归因、以偏概全、拿个例当规律的必须扣分。
-2. 去水后的评论区风向（0–35 分）：
-   - 先剔除作者自回及低信息量水评（如「666/收藏了/持续关注/我也要学/非常有帮助/感谢分享/求回关」等）。
-   - 若评论区大量质疑风险（掉订阅、过时、收不到款、前半段太啰嗦）或清一色互粉客套水评，必须扣至 ≤22 分。
-   - 若 top_replies_sample 为空或少于 3 条，按中性保守给 24–28 分，并如实写「样本评论稀疏/未展开」，严禁编造评论内容！
-3. 互动比值与防误杀（0–20 分）：
-   - 严禁超过 20 分！综合看藏赞比、互动率与有效评论纯度，不盲信绝对赞数。
+【正文含金量评分量表（满分 ${CONTENT_MAX}，三个子维度之和）】
+1. ${R.evidence.label}（0–${R.evidence.max}）：作者亲自跑通的实测、真实参数/报错/账单/营收或实盘数据、可复现命令或脚本；二手整理、道听途说、无出处的数据给低分。深度商业复盘/思考长文不强求代码脚本，有真实数据与一手经历即可给高分。
+2. ${R.density.label}（0–${R.density.max}）：有效信息与独特洞察的密度；铺垫冗长、车轱辘话、清单凑字、通用常识、情绪鸡汤给低分。
+3. ${R.honesty.label}（0–${R.honesty.max}）：【逻辑与诚实度】主动声明适用前提、样本/数据边界与局限性的作者（含非技术类的商业、营销、方法论实操复盘）给高分；明显幸存者偏差、强行归因、以偏概全、拿个例当规律的必须扣分。
+总分参考档（三项之和）：
+${contentBands()}
 
-【毒点扣分项 penalties（在基础分之外单独列出，无毒点输出 []，最多 3 项、每种类型至多 1 项）】
+【毒点扣分项 penalties（在正文分之外单独列出，无毒点输出 []，最多 3 项、每种类型至多 1 项）】
 - "ai_fluff"：AI 注水 / 洗稿空话 / 车轱辘话凑字数，单项 -1 到 -15；
 - "clickbait_anxiety"：标题党 / 贩卖焦虑 / 标题承诺正文未兑现，单项 -1 到 -10；
 - "soft_ad"：软广 / 引流私域 / 返佣带货钩子，单项 -1 到 -15；
@@ -481,20 +592,19 @@ export function buildScoringSystemPrompt(engineRole: string): string {
 
 【硬性要求】
 - 纯洗稿 / 水文 / 硬广时，unique_value 直接写「无实质内容，直接跳过」，严禁硬挤干货挽尊。
-- 总分与等级由后端按「三项之和 + 毒点扣分（合计最多 -30）」确定性重算，你只需如实给分项与毒点。
+- 总分与等级由后端按「三个子维度之和 + 毒点扣分（合计最多 -30）」确定性重算，你只需如实给子维度分与毒点。
 
 【等级换算】
-S: >=85 | A: 75–84 | B: 60–74 | C: <60
+S: >=${GRADE_THRESHOLDS.S} | A: ${GRADE_THRESHOLDS.A}–${GRADE_THRESHOLDS.S - 1} | B: ${GRADE_THRESHOLDS.B}–${GRADE_THRESHOLDS.A - 1} | C: <${GRADE_THRESHOLDS.B}
 
 只返回严格 JSON 对象，字段如下：
 {
   "grade": "S"|"A"|"B"|"C",
   "total_score": 0-100整数(三项之和加毒点扣分),
-  "breakdown": {"content_45": int, "replies_35": int, "metrics_20": int},
+  "breakdown": {"evidence": ${range("evidence")}, "density": ${range("density")}, "honesty": ${range("honesty")}},
   "penalties": [{"type": "ai_fluff"|"clickbait_anxiety"|"soft_ad", "label": "短标签(<=8字)", "points": -8, "reason": "具体依据(<=24字)"}],
   "tags": ["短标签1", "短标签2", "短标签3"],
   "verdict": "1句定性判词(<=45字，犀利说人话)",
-  "reply_sentiment": "1句去水评论区风向(<=45字，无样本如实说明)",
   "unique_value": "1句唯一干货点或省时读法建议(<=45字；无实质内容写「无实质内容，直接跳过」)"
 }`;
 }

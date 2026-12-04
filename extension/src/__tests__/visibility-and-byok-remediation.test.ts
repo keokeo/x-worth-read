@@ -423,7 +423,7 @@ describe("BLOCK-2: background fails closed when the BYOK state is unknown", () =
   it("readByokSecretsStatus distinguishes configured / absent / unknown", async () => {
     const { local } = makeBackgroundChrome();
     expect((await readByokSecretsStatus()).state).toBe("absent");
-    local.set(BYOK_SECRETS_KEY, { geminiApiKey: "k-1", geminiModel: "gemini-2.5-flash", twitterApiIoKey: "" });
+    local.set(BYOK_SECRETS_KEY, { geminiApiKey: "k-1", geminiModel: "gemini-2.5-flash" });
     expect((await readByokSecretsStatus()).state).toBe("configured");
     local.set(BYOK_SECRETS_KEY, "garbage");
     expect(await readByokSecretsStatus()).toEqual({ state: "unknown", reason: "CORRUPTED" });
@@ -470,8 +470,8 @@ describe("BLOCK-2: background fails closed when the BYOK state is unknown", () =
   });
 });
 
-const KEY_A = { geminiApiKey: "k-a", geminiModel: "gemini-2.5-flash", twitterApiIoKey: "" };
-const EXISTING_KEY = { geminiApiKey: "old-key", geminiModel: "gemini-2.5-flash", twitterApiIoKey: "" };
+const KEY_A = { geminiApiKey: "k-a", geminiModel: "gemini-2.5-flash" };
+const EXISTING_KEY = { geminiApiKey: "old-key", geminiModel: "gemini-2.5-flash" };
 
 const saveMsg = (secrets: typeof KEY_A = KEY_A) =>
   handleRuntimeMessage({ type: "SAVE_BYOK_SECRETS", ...secrets }, okBatchFetch() as never, POPUP_SENDER);
@@ -579,7 +579,7 @@ describe("BLOCK-2: BYOK key changes vs BATCH_RATINGS interleavings never leak Tw
       reads += 1;
       if (reads === 1) {
         // A racing write lands right after our first (absent) read.
-        local.set(BYOK_SECRETS_KEY, { geminiApiKey: "raced-key", geminiModel: "gemini-2.5-flash", twitterApiIoKey: "" });
+        local.set(BYOK_SECRETS_KEY, { geminiApiKey: "raced-key", geminiModel: "gemini-2.5-flash" });
         return {};
       }
       return { [BYOK_SECRETS_KEY]: local.get(BYOK_SECRETS_KEY) };
@@ -1580,7 +1580,7 @@ describe("STRUCT-4: forged senders can never save / clear the BYOK key", () => {
     const { local, chromeMock, tabsSend } = makeBackgroundChrome({ tabs: [{ id: 1, url: "https://x.com/home" }] });
     local.set(BYOK_SECRETS_KEY, EXISTING_KEY);
     for (const msg of [
-      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "attacker-key-123", geminiModel: "gemini-2.5-flash", twitterApiIoKey: "" },
+      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "attacker-key-123", geminiModel: "gemini-2.5-flash" },
       { type: "CLEAR_BYOK_SECRETS" },
       { type: "SAVE_BYOK_SECRETS", junk: true },
     ]) {
@@ -1608,10 +1608,10 @@ describe("STRUCT-4: forged senders can never save / clear the BYOK key", () => {
   it("the trusted popup with a malformed payload is rejected without echoing the key or touching storage", async () => {
     const { chromeMock } = makeBackgroundChrome();
     for (const bad of [
-      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "leak-me-999", geminiModel: "gemini-2.5-flash", twitterApiIoKey: "", extra: 1 },
-      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "leak-me-999", geminiModel: "../evil", twitterApiIoKey: "" },
-      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "leak-me-999", geminiModel: "gemini-2.5-flash" },
-      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "x".repeat(513), geminiModel: "gemini-2.5-flash", twitterApiIoKey: "" },
+      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "leak-me-999", geminiModel: "gemini-2.5-flash", extra: 1 },
+      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "leak-me-999", geminiModel: "../evil" },
+      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "leak-me-999", geminiModel: "gemini-2.5-flash", twitterApiIoKey: "" },
+      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "x".repeat(513), geminiModel: "gemini-2.5-flash" },
       { type: "CLEAR_BYOK_SECRETS", geminiApiKey: "leak-me-999" },
     ]) {
       const res = await handleRuntimeMessage(bad, okBatchFetch() as never, POPUP_SENDER);

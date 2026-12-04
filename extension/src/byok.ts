@@ -15,14 +15,13 @@ import {
   type RuntimeResponse,
 } from "./types";
 import {
+  buildModelUserPayload,
   buildScoringSystemPrompt,
   computeLayer1Metrics,
-  filterWaterReplies,
   gradeFromScore,
-  isWaterReply,
   normalizeModelRating,
+  SCORING_VERSION,
   toSafeCount,
-  truncateContentForModel,
   type NormalizedModelRating,
 } from "../../web/src/shared/scoring";
 
@@ -49,10 +48,18 @@ export class ByokInvalidModelOutputError extends Error {
 /** Same grade thresholds as the backend (single implementation in shared/scoring). */
 export const byokGradeFromScore = gradeFromScore;
 
+/**
+ * Fields of pre-v1.2 BYOK entries that are no longer used (the replies
+ * dimension was removed). They are never read, and the Service Worker purges
+ * them from chrome.storage.local on startup (see background
+ * purgeLegacyByokFields) with the same read-back confirmation as a save.
+ */
+export const LEGACY_BYOK_SECRET_FIELDS = ["twitterApiIoKey"] as const;
+
 const BYOK_SYNC_FORBIDDEN_KEYS = [
   BYOK_SECRETS_KEY,
   "geminiApiKey",
-  "twitterApiIoKey",
+  ...LEGACY_BYOK_SECRET_FIELDS,
 ] as const;
 
 /**
@@ -96,7 +103,6 @@ function emptyByokSecrets(): ByokSecrets {
   return {
     geminiApiKey: "",
     geminiModel: DEFAULT_GEMINI_MODEL,
-    twitterApiIoKey: "",
   };
 }
 
@@ -107,7 +113,7 @@ function emptyByokSecrets(): ByokSecrets {
  *
  * `state` is about the Gemini key only (BYOK direct mode / public lookups):
  * `absent` means "no Gemini key", even when the storage entry still holds a
- * TwitterAPI.io key or a custom model. `entryPresent` reports whether the
+ * custom model. `entryPresent` reports whether the
  * BYOK_SECRETS_KEY storage entry itself exists. Save / clear confirmation must
  * NOT use this status: it uses verifyByokStorageState(), which checks the raw
  * entry (existence and every field).
@@ -175,7 +181,7 @@ export async function readByokStorageEntry(): Promise<ByokStorageEntry> {
   return raw === undefined ? { state: "missing" } : { state: "present", raw };
 }
 
-const BYOK_SECRET_FIELDS = ["geminiApiKey", "geminiModel", "twitterApiIoKey"] as const;
+const BYOK_SECRET_FIELDS = ["geminiApiKey", "geminiModel"] as const;
 
 export type ByokStorageVerification =
   | { state: "confirmed"; entry: ByokStorageEntry }
@@ -191,9 +197,10 @@ export type ByokStorageVerification =
  * Confirms the real storage state against what was submitted:
  * - expected === null (clear / all-empty save): the whole BYOK_SECRETS_KEY
  *   entry must NOT exist (`raw[BYOK_SECRETS_KEY] === undefined`), whatever it
- *   holds (a TwitterAPI.io key or a model alone still counts as present);
- * - otherwise the entry must exist, be a plain object with exactly the three
- *   fields, and each field must equal the sanitized submitted value.
+ *   holds (a model or a legacy field alone still counts as present);
+ * - otherwise the entry must exist, be a plain object with exactly the BYOK
+ *   fields (no legacy field left behind), and each field must equal the
+ *   sanitized submitted value.
  * Never returns or logs any secret value.
  */
 export function verifyByokStorageEntry(
@@ -231,6 +238,14 @@ export async function verifyByokStorageState(
   return verifyByokStorageEntry(await readByokStorageEntry(), expected);
 }
 
+/** True when the stored entry still carries a pre-v1.2 field (e.g. a TwitterAPI.io key). */
+export function byokEntryHasLegacyFields(entry: ByokStorageEntry): boolean {
+  if (entry.state !== "present" || !entry.raw || typeof entry.raw !== "object") return false;
+  return LEGACY_BYOK_SECRET_FIELDS.some((field) =>
+    Object.prototype.hasOwnProperty.call(entry.raw, field)
+  );
+}
+
 /** True when the read-back entry holds a non-empty Gemini key (fail closed: unknown => true). */
 export function byokEntryHasGeminiKey(entry: ByokStorageEntry): boolean {
   if (entry.state === "unknown") return true;
@@ -256,12 +271,9 @@ export function normalizeByokSubmission(input: Partial<ByokSecrets>): ByokSubmis
   const secrets = sanitizeByokSecrets({
     geminiApiKey: input.geminiApiKey ?? "",
     geminiModel: validatedModel,
-    twitterApiIoKey: input.twitterApiIoKey ?? "",
   });
   const hasAnyCustomValue =
-    secrets.geminiApiKey.length > 0 ||
-    secrets.twitterApiIoKey.length > 0 ||
-    secrets.geminiModel !== DEFAULT_GEMINI_MODEL;
+    secrets.geminiApiKey.length > 0 || secrets.geminiModel !== DEFAULT_GEMINI_MODEL;
   return { ok: true, secrets, clear: !hasAnyCustomValue };
 }
 
@@ -487,7 +499,7 @@ export async function saveByokSecrets(
  * Clears all local BYOK secrets from chrome.storage.local, then reads the
  * entry back: it only resolves once `raw[BYOK_SECRETS_KEY] === undefined` is
  * confirmed. A throwing remove propagates; a read-back failure or an entry
- * that is still there (even one holding only a TwitterAPI.io key / a model)
+ * that is still there (even one holding only a model / a legacy field)
  * throws ByokStorageNotConfirmedError.
  * Low-level storage primitive: only the background Service Worker calls it.
  */
@@ -513,20 +525,6 @@ export async function purgeByokFromSyncStorage(): Promise<void> {
   }
 }
 
-interface RawReply {
-  id: string;
-  author_handle: string;
-  text: string;
-  likes: number;
-}
-
-/** Shared Layer-1 water-reply filter (identical to the backend implementation). */
-export const isByokWaterReply = isWaterReply;
-
-export function filterByokWaterReplies(replies: RawReply[], authorHandle: string) {
-  return filterWaterReplies(replies, authorHandle);
-}
-
 /**
  * Strictly validates and normalizes the JSON object returned by the BYOK Gemini
  * model with the exact same contract as the backend (shared/scoring
@@ -535,15 +533,8 @@ export function filterByokWaterReplies(replies: RawReply[], authorHandle: string
  * clamp(raw_total + penalty_total, 0, 100). Throws ByokInvalidModelOutputError
  * with a fixed safe message on any invalid payload.
  */
-export function validateAndNormalizeByokModelOutput(
-  raw: unknown,
-  repliesUnavailable: boolean
-): NormalizedModelRating {
-  return normalizeModelRating(
-    raw,
-    { repliesUnavailable },
-    () => new ByokInvalidModelOutputError()
-  );
+export function validateAndNormalizeByokModelOutput(raw: unknown): NormalizedModelRating {
+  return normalizeModelRating(raw, () => new ByokInvalidModelOutputError());
 }
 
 function createTimeoutSignal(ms: number): AbortSignal | undefined {
@@ -588,39 +579,6 @@ interface FxTwitterPayload {
   };
 }
 
-interface TwitterApiIoPayload {
-  tweets?: Array<{
-    id?: string;
-    text?: string;
-    likeCount?: number;
-    likes?: number;
-    author?: {
-      userName?: string;
-      screen_name?: string;
-    };
-  }>;
-  replies?: Array<{
-    id?: string;
-    text?: string;
-    likeCount?: number;
-    likes?: number;
-    author?: {
-      userName?: string;
-      screen_name?: string;
-    };
-  }>;
-  data?: Array<{
-    id?: string;
-    text?: string;
-    likeCount?: number;
-    likes?: number;
-    author?: {
-      userName?: string;
-      screen_name?: string;
-    };
-  }>;
-}
-
 interface GeminiResponsePayload {
   candidates?: Array<{
     content?: {
@@ -661,10 +619,8 @@ function parseJsonResponseText(text: string): unknown {
  * Executes the complete BYOK direct rating pipeline exclusively inside the
  * background Service Worker:
  * 1. FxTwitter public status/article fetch (redirect: error)
- * 2. Optional TwitterAPI.io replies fetch via X-API-Key header (redirect: error)
- *    with local Layer-1 water reply filtering & graceful fallback
- * 3. Google AI Studio Gemini API call via x-goog-api-key header (redirect: error)
- * 4. Strict validateRatingRecord schema validation
+ * 2. Google AI Studio Gemini API call via x-goog-api-key header (redirect: error)
+ * 3. Strict validateRatingRecord schema validation
  *
  * NEVER calls apiBaseUrl and NEVER echoes any API key plaintext in errors.
  */
@@ -678,9 +634,7 @@ export async function rateTweetWithByok(
   }
 
   const secrets = sanitizeByokSecrets(rawSecrets);
-  const sensitiveValues = [secrets.geminiApiKey, secrets.twitterApiIoKey].filter(
-    Boolean
-  );
+  const sensitiveValues = [secrets.geminiApiKey].filter(Boolean);
   const safeError = (
     error: string,
     message: string,
@@ -794,60 +748,6 @@ export async function rateTweetWithByok(
   const title =
     (tweet.article?.title || "").trim() || deriveTitleFromText(content);
 
-  // 2. Optional replies via TwitterAPI.io (X-API-Key header only, redirect: error)
-  let repliesSource: "twitterapi.io" | "unavailable" = "unavailable";
-  let repliesNotice: string | null =
-    "未配置评论数据源（TwitterAPI.io Key 未填），已按中性保守分降级处理";
-  let rawReplies: RawReply[] = [];
-
-  if (secrets.twitterApiIoKey) {
-    try {
-      const repRes = await fetchImpl(
-        `https://api.twitterapi.io/twitter/tweet/replies?tweetId=${encodeURIComponent(
-          tweetId
-        )}`,
-        {
-          method: "GET",
-          headers: {
-            Accept: "application/json",
-            "X-API-Key": secrets.twitterApiIoKey,
-          },
-          redirect: "error",
-          signal: createTimeoutSignal(10_000),
-        }
-      );
-
-      if (repRes.status >= 300 && repRes.status < 400) {
-        repliesNotice = "评论数据源发生未授权重定向，已自动降级为中性保守评分";
-      } else if (!repRes.ok) {
-        repliesNotice = `评论数据源返回 HTTP ${repRes.status}，已自动降级为中性保守评分`;
-      } else {
-        const repJson = (await repRes.json()) as TwitterApiIoPayload;
-        const list = repJson.tweets ?? repJson.replies ?? repJson.data ?? [];
-        if (Array.isArray(list)) {
-          rawReplies = list
-            .map((item, idx) => ({
-              id: String(item.id || `${tweetId}-r-${idx}`),
-              author_handle: String(
-                item.author?.userName || item.author?.screen_name || "unknown"
-              ).trim(),
-              text: String(item.text || "").trim(),
-              likes: toSafeCount(item.likeCount ?? item.likes),
-            }))
-            .filter((item) => item.text.length > 0)
-            .sort((a, b) => b.likes - a.likes)
-            .slice(0, 20);
-          repliesSource = "twitterapi.io";
-          repliesNotice = null;
-        } else {
-          repliesNotice = "评论数据源返回格式异常，已自动降级为中性保守评分";
-        }
-      }
-    } catch {
-      repliesNotice = "评论数据源请求超时或连接失败，已自动降级为中性保守评分";
-    }
-  }
-
   const metrics = computeLayer1Metrics(content, {
     likes: toSafeCount(tweet.likes),
     bookmarks: toSafeCount(tweet.bookmarks),
@@ -855,43 +755,10 @@ export async function rateTweetWithByok(
     retweets: toSafeCount(tweet.retweets),
     views: toSafeCount(tweet.views),
   });
-  const filteredReplies = filterByokWaterReplies(rawReplies, authorHandle);
-  const { text: truncatedContent, truncated } = truncateContentForModel(content);
 
-  // 3. Call Google AI Studio Gemini API (x-goog-api-key header only, redirect: error)
-  const userPayload = {
-    tweet_id: tweetId,
-    author: authorHandle,
-    author_name: authorName,
-    is_article: isArticle,
-    title,
-    content_truncated: truncated,
-    full_char_len: metrics.char_len,
-    estimated_read_mins: metrics.estimated_read_mins,
-    metrics: {
-      likes: metrics.likes,
-      bookmarks: metrics.bookmarks,
-      replies: metrics.replies,
-      retweets: metrics.retweets,
-      views: metrics.views,
-      bookmark_to_like_ratio: metrics.bookmark_to_like_ratio,
-      reply_to_like_ratio: metrics.reply_to_like_ratio,
-      engagement_rate_pct: metrics.engagement_rate_pct,
-    },
-    replies_source: repliesSource,
-    replies_notice: repliesNotice,
-    water_reply_count: filteredReplies.water_reply_count,
-    author_self_reply_count: filteredReplies.author_self_reply_count,
-    substantive_reply_count: filteredReplies.substantive_reply_count,
-    top_replies_sample: filteredReplies.substantive_replies
-      .slice(0, 15)
-      .map((r) => ({
-        author: r.author_handle,
-        likes: r.likes,
-        text: r.text.slice(0, 280),
-      })),
-    content: truncatedContent,
-  };
+  // 2. Call Google AI Studio Gemini API (x-goog-api-key header only, redirect: error)
+  // Content only: no engagement metrics, no author (cold-start fairness).
+  const userPayload = buildModelUserPayload({ title, content });
 
   const geminiEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
@@ -984,10 +851,7 @@ export async function rateTweetWithByok(
 
   let normalized: ReturnType<typeof validateAndNormalizeByokModelOutput>;
   try {
-    normalized = validateAndNormalizeByokModelOutput(
-      parsedModelJson,
-      repliesSource === "unavailable"
-    );
+    normalized = validateAndNormalizeByokModelOutput(parsedModelJson);
   } catch {
     return safeError(
       "INVALID_RESPONSE",
@@ -1010,6 +874,7 @@ export async function rateTweetWithByok(
     char_len: metrics.char_len,
     estimated_read_mins: metrics.estimated_read_mins,
     metrics,
+    scoring_version: SCORING_VERSION,
     grade: normalized.grade,
     total_score: normalized.total_score,
     breakdown: normalized.breakdown,
@@ -1017,18 +882,13 @@ export async function rateTweetWithByok(
     penalty_total: normalized.penalty_total,
     tags: normalized.tags,
     verdict: normalized.verdict,
-    reply_sentiment: normalized.reply_sentiment,
     unique_value: normalized.unique_value,
-    replies_source: repliesSource,
-    replies_notice: repliesNotice,
-    water_reply_count: filteredReplies.water_reply_count,
-    substantive_reply_count: filteredReplies.substantive_reply_count,
     model,
     rated_at: now.toISOString(),
     expires_at: expires.toISOString(),
   };
 
-  // 4. Strong schema validation (exact same contract as backend responses)
+  // 3. Strong schema validation (exact same contract as backend responses)
   const validated = validateRatingRecord(candidateRecord);
   if (!validated || validated.tweet_id !== tweetId) {
     return safeError("INVALID_RESPONSE", "本地模型返回数据校验失败，已安全拦截");

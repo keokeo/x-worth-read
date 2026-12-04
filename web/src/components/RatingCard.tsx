@@ -2,7 +2,12 @@
 
 import { useState } from "react";
 import type { RatingGrade, RatingRecord } from "@/lib/types";
-import { ACTION_LABELS, formatPenaltySummary } from "@/shared/scoring";
+import {
+  ACTION_LABELS,
+  breakdownBars,
+  formatBreakdown,
+  formatPenaltySummary,
+} from "@/shared/scoring";
 
 const GRADE_STYLE: Record<
   RatingGrade,
@@ -68,9 +73,7 @@ export function RatingCard({
   // Legacy cached rows have no penalties → null → no strip (never fake "0 毒点").
   const penaltySummary = formatPenaltySummary(rating.penalties);
 
-  const contentPct = Math.round((rating.breakdown.content_45 / 45) * 100);
-  const repliesPct = Math.round((rating.breakdown.replies_35 / 35) * 100);
-  const metricsPct = Math.round((rating.breakdown.metrics_20 / 20) * 100);
+  const bars = breakdownBars(rating.breakdown);
 
   return (
     <article
@@ -105,9 +108,7 @@ export function RatingCard({
                 )}
               </div>
               <div className="mt-0.5 text-xs font-semibold text-[#64748B]">
-                正文 {rating.breakdown.content_45}/45 · 评论{" "}
-                {rating.breakdown.replies_35}/35 · 互动{" "}
-                {rating.breakdown.metrics_20}/20
+                {formatBreakdown(rating.breakdown)}
               </div>
             </div>
           </div>
@@ -121,52 +122,33 @@ export function RatingCard({
                 {tag}
               </span>
             ))}
-            {rating.replies_source === "unavailable" && (
-              <span className="rounded-full bg-[#FEF3C7] px-2.5 py-1 text-[11px] font-bold text-[#92400E]">
-                评论源未配置·保守分
-              </span>
-            )}
           </div>
         </div>
 
-        {/* 3 Mini Score Bars */}
-        <div className="mb-3 grid grid-cols-3 gap-2">
-          <div className="rounded-lg bg-[#F8FAFC] px-2.5 py-1.5">
-            <div className="mb-1 flex justify-between text-[11px] font-semibold text-[#475569]">
-              <span>正文</span>
-              <span className="text-[#0F172A]">{rating.breakdown.content_45}/45</span>
+        {/* Pure-content score bars (sub-dimensions from shared CONTENT_RUBRIC) */}
+        <div
+          className="mb-3 grid gap-2"
+          style={{ gridTemplateColumns: `repeat(${bars.length}, minmax(0, 1fr))` }}
+        >
+          {bars.map((bar) => (
+            <div key={bar.label} className="rounded-lg bg-[#F8FAFC] px-2.5 py-1.5">
+              <div className="mb-1 flex justify-between text-[11px] font-semibold text-[#475569]">
+                <span>{bar.label}</span>
+                <span className="text-[#0F172A]">
+                  {bar.value}/{bar.max}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E2E8F0]">
+                <div
+                  className="h-full rounded-full"
+                  style={{
+                    width: `${Math.round((bar.value / bar.max) * 100)}%`,
+                    backgroundColor: style.barColor,
+                  }}
+                />
+              </div>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E2E8F0]">
-              <div
-                className="h-full rounded-full"
-                style={{ width: `${contentPct}%`, backgroundColor: style.barColor }}
-              />
-            </div>
-          </div>
-          <div className="rounded-lg bg-[#F8FAFC] px-2.5 py-1.5">
-            <div className="mb-1 flex justify-between text-[11px] font-semibold text-[#475569]">
-              <span>评论</span>
-              <span className="text-[#0F172A]">{rating.breakdown.replies_35}/35</span>
-            </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E2E8F0]">
-              <div
-                className="h-full rounded-full"
-                style={{ width: `${repliesPct}%`, backgroundColor: "#D97706" }}
-              />
-            </div>
-          </div>
-          <div className="rounded-lg bg-[#F8FAFC] px-2.5 py-1.5">
-            <div className="mb-1 flex justify-between text-[11px] font-semibold text-[#475569]">
-              <span>互动</span>
-              <span className="text-[#0F172A]">{rating.breakdown.metrics_20}/20</span>
-            </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E2E8F0]">
-              <div
-                className="h-full rounded-full"
-                style={{ width: `${metricsPct}%`, backgroundColor: "#2563EB" }}
-              />
-            </div>
-          </div>
+          ))}
         </div>
 
         {/* Toxic-point penalty strip (only when the model flagged penalties) */}
@@ -192,39 +174,23 @@ export function RatingCard({
           </a>
         </h3>
 
-        {/* Metrics Strip */}
+        {/* Meta strip: read time + public counts (display only, never scored) */}
         <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-[11.5px] font-semibold text-[#475569]">
           <span>
             约 <b className="text-[#0F172A]">{rating.estimated_read_mins} 分钟</b>(
             {formatCharLen(rating.char_len)})
           </span>
-          <span>
-            藏/赞{" "}
-            <b className="text-[#0F172A]">
-              {rating.metrics.bookmark_to_like_ratio.toFixed(2)}
-            </b>
-          </span>
-          <span>
-            互动率{" "}
-            <b className="text-[#0F172A]">
-              {rating.metrics.engagement_rate_pct.toFixed(2)}%
-            </b>
-          </span>
-          <span>
+          <span title="公开数据仅供参考，不参与评分">
             赞 <b className="text-[#0F172A]">{formatCompactNumber(rating.metrics.likes)}</b> · 藏{" "}
             <b className="text-[#0F172A]">{formatCompactNumber(rating.metrics.bookmarks)}</b>
           </span>
         </div>
 
-        {/* 3 Structured Verdict Rows */}
+        {/* Structured Verdict Rows */}
         <div className="flex flex-col gap-2">
           <div className="rounded-lg border-l-[3px] border-l-[#0F172A] bg-[#F8FAFC] px-3 py-2 text-[12.8px] leading-relaxed text-[#334155]">
             <strong className="text-[#0F172A]">定性：</strong>
             {rating.verdict}
-          </div>
-          <div className="rounded-lg border-l-[3px] border-l-[#D97706] bg-[#FFFBEB] px-3 py-2 text-[12.8px] leading-relaxed text-[#334155]">
-            <strong className="text-[#0F172A]">评论风向：</strong>
-            {rating.reply_sentiment}
           </div>
           <div className="rounded-lg border-l-[3px] border-l-[#059669] bg-[#ECFDF5] px-3 py-2 text-[12.8px] leading-relaxed text-[#334155]">
             <strong className="text-[#0F172A]">干货/读法：</strong>
@@ -264,18 +230,10 @@ export function RatingCard({
               <div>收藏：{formatCompactNumber(rating.metrics.bookmarks)}</div>
               <div>回复：{formatCompactNumber(rating.metrics.replies)}</div>
               <div>转发：{formatCompactNumber(rating.metrics.retweets)}</div>
-              <div>
-                回复/赞：{rating.metrics.reply_to_like_ratio.toFixed(2)}
-              </div>
             </div>
+            <div className="mt-1 text-[11px] text-[#94A3B8]">公开数据仅供参考，不参与评分（v1.2 起纯正文评分）</div>
             <div className="mt-2 border-t border-[#E2E8F0] pt-2 text-[11px] text-[#64748B]">
               <div>
-                评论源：
-                {rating.replies_source === "twitterapi.io"
-                  ? `twitterapi.io（有效评论 ${rating.substantive_reply_count} 条，过滤水评 ${rating.water_reply_count} 条）`
-                  : rating.replies_notice || "未配置评论源（已按保守中立分降级）"}
-              </div>
-              <div className="mt-0.5">
                 Tweet ID：{rating.tweet_id} · 引擎：{rating.model} · 评级时间：
                 {new Date(rating.rated_at).toLocaleString("zh-CN")}
               </div>

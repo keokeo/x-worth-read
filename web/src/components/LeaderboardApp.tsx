@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { LeaderboardResponse, RateApiResponse } from "@/lib/types";
-import { GRADE_SHORT_LABELS as G } from "@/shared/scoring";
+import { GRADE_SHORT_LABELS as G, WEIGHTS_SUMMARY } from "@/shared/scoring";
 import { RatingCard } from "./RatingCard";
 
 type ViewFilter = "all" | "good" | "avoid" | "S" | "A" | "B" | "C";
@@ -113,16 +113,14 @@ export function LeaderboardApp({
                 X WorthRead · X 好文榜
               </h1>
               <p className="text-xs font-medium text-[#526071]">
-                3 秒识别真正值得精读的 X 长文，揪出标题党、二手整理与水评互吹
+                3 秒识别真正值得精读的 X 长文，揪出标题党、二手整理与 AI 注水
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="rounded-xl bg-[#0F172A] px-3.5 py-2 text-xs font-bold text-[#F8FAFC]">
-              模型权重：<span className="text-[#38BDF8]">正文 45%</span> +{" "}
-              <span className="text-[#38BDF8]">去水评论 35%</span> +{" "}
-              <span className="text-[#38BDF8]">互动比值 20%</span>
+              模型权重：<span className="text-[#38BDF8]">{WEIGHTS_SUMMARY}</span>
             </div>
             <a
               href="#install-guide"

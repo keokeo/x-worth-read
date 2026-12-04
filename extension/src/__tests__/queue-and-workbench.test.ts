@@ -86,23 +86,15 @@ function makeRating(
       reply_to_like_ratio: 0.13,
       engagement_rate_pct: 2.9,
     },
+    scoring_version: 2,
     grade: "S",
     total_score: 91,
-    breakdown: {
-      content_45: 43,
-      replies_35: 29,
-      metrics_20: 19,
-    },
+    breakdown: { content: 91, parts: { evidence: 40, density: 31, honesty: 20 } },
     penalties: [],
     penalty_total: 0,
     tags: ["硬核实测", "AI"],
     verdict: "一手硬核实测，含完整数据和代码，强烈推荐精读。",
-    reply_sentiment: "评论区多为实操追问，正向认可高。",
     unique_value: "给出可复现成本对比与避坑清单。",
-    replies_source: "twitterapi.io",
-    replies_notice: null,
-    water_reply_count: 1,
-    substantive_reply_count: 8,
     model: "gemini-4-hydrogen",
     rated_at: "2026-12-03T02:00:00.000Z",
     expires_at: "2026-12-04T02:00:00.000Z",
@@ -506,12 +498,12 @@ describe("Queue storage, deduplication, caps, dismissedIds, and Action Badge", (
           [idA]: makeRating(idA, {
             grade: "A",
             total_score: 82,
-            breakdown: { content_45: 38, replies_35: 27, metrics_20: 17 },
+            breakdown: { content: 82, parts: { evidence: 33, density: 29, honesty: 20 } },
           }),
           [idB]: makeRating(idB, {
             grade: "S",
             total_score: 94,
-            breakdown: { content_45: 45, replies_35: 30, metrics_20: 19 },
+            breakdown: { content: 94, parts: { evidence: 40, density: 33, honesty: 21 } },
           }),
         },
       }),
@@ -631,7 +623,6 @@ describe("Content script bar modes (+ 待评 vs 已收待评) and isTrusted prot
     const shadowAuto = renderBarContent(
       barAuto as unknown as HTMLElement,
       tweetId,
-      null,
       undefined,
       candidate
     ) as unknown as InstanceType<typeof FakeNode>;
@@ -644,7 +635,6 @@ describe("Content script bar modes (+ 待评 vs 已收待评) and isTrusted prot
     const shadowManual = renderBarContent(
       barManual as unknown as HTMLElement,
       tweetId,
-      null,
       undefined,
       candidate
     ) as unknown as InstanceType<typeof FakeNode>;

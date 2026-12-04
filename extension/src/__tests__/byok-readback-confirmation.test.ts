@@ -12,6 +12,8 @@ import {
   getActiveByokOpIdsForTests,
   handleBatchRatings,
   handleRuntimeMessage,
+  initBackgroundListeners,
+  purgeLegacyByokFields,
   SETTINGS_KEY,
 } from "../background";
 import {
@@ -35,9 +37,17 @@ import { DEFAULT_GEMINI_MODEL } from "../types";
 const RUNTIME_ID = "kbpceplfigpjpddnhflkjilflecghfnj";
 const POPUP_SENDER = { id: RUNTIME_ID, url: `chrome-extension://${RUNTIME_ID}/popup.html` };
 
-const TW_ONLY = { geminiApiKey: "", geminiModel: DEFAULT_GEMINI_MODEL, twitterApiIoKey: "tw-secret-only-1234" };
-const FULL = { geminiApiKey: "gm-secret-full-5678", geminiModel: "gemini-2.5-pro", twitterApiIoKey: "tw-secret-full-9012" };
-const SECRET_VALUES = [TW_ONLY.twitterApiIoKey, FULL.geminiApiKey, FULL.twitterApiIoKey];
+/** Pre-v1.2 entries still holding the removed TwitterAPI.io key (no Gemini key / with one). */
+const LEGACY_TW_ONLY = { geminiApiKey: "", geminiModel: DEFAULT_GEMINI_MODEL, twitterApiIoKey: "tw-secret-only-1234" };
+const FULL = { geminiApiKey: "gm-secret-full-5678", geminiModel: "gemini-2.5-pro" };
+const LEGACY_FULL = { ...FULL, twitterApiIoKey: "tw-secret-full-9012" };
+/** No Gemini key, custom model only: a present entry whose status is still "absent". */
+const MODEL_ONLY = { geminiApiKey: "", geminiModel: "gemini-2.5-pro" };
+const SECRET_VALUES = [LEGACY_TW_ONLY.twitterApiIoKey, FULL.geminiApiKey, LEGACY_FULL.twitterApiIoKey];
+const formOf = (v: { geminiApiKey: string; geminiModel: string }) => ({
+  geminiApiKey: v.geminiApiKey,
+  geminiModel: v.geminiModel,
+});
 
 const originalChrome = (globalThis as { chrome?: unknown }).chrome;
 
@@ -118,14 +128,13 @@ const workerSend = (req: RuntimeRequest) =>
   handleRuntimeMessage(req, vi.fn() as never, POPUP_SENDER);
 
 const clearMsg = () => workerSend({ type: "CLEAR_BYOK_SECRETS" });
-const saveMsg = (secrets: { geminiApiKey: string; geminiModel: string; twitterApiIoKey: string }) =>
-  workerSend({ type: "SAVE_BYOK_SECRETS", ...secrets });
+const saveMsg = (secrets: { geminiApiKey: string; geminiModel: string }) =>
+  workerSend({ type: "SAVE_BYOK_SECRETS", ...formOf(secrets) });
 
-function makeForm(values: { geminiApiKey: string; geminiModel: string; twitterApiIoKey: string }): ByokFormView {
+function makeForm(values: { geminiApiKey: string; geminiModel: string }): ByokFormView {
   return {
     geminiApiKey: { value: values.geminiApiKey },
     geminiModel: { value: values.geminiModel },
-    twitterApiIoKey: { value: values.twitterApiIoKey },
     status: { textContent: "", style: { color: "" } },
   };
 }
@@ -134,7 +143,6 @@ function formValues(form: ByokFormView) {
   return {
     geminiApiKey: form.geminiApiKey.value,
     geminiModel: form.geminiModel.value,
-    twitterApiIoKey: form.twitterApiIoKey.value,
   };
 }
 
@@ -163,12 +171,12 @@ afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// Scenario 1: only a TwitterAPI.io key stored, storage.local.remove throws
+// Scenario 1: only a (legacy) TwitterAPI.io key stored, storage.local.remove throws
 // ---------------------------------------------------------------------------
 
-describe("SCENARIO-1: TwitterAPI.io-only entry, CLEAR with storage.local.remove throwing", () => {
+describe("SCENARIO-1: legacy TwitterAPI.io-only entry, CLEAR with storage.local.remove throwing", () => {
   it("worker: ok:false BYOK_CLEAR_FAILED (never a false success), entry kept, no secret echoed", async () => {
-    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: TW_ONLY });
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
     failByokRemove(chromeMock, local);
 
     // Gemini key empty: the status alone used to say "absent" (-> false success).
@@ -177,7 +185,7 @@ describe("SCENARIO-1: TwitterAPI.io-only entry, CLEAR with storage.local.remove 
     const res = await clearMsg();
     expect(res).toEqual({ ok: false, error: "BYOK_CLEAR_FAILED", message: BYOK_CLEAR_FAILED_MESSAGE });
     expectNoSecretLeak(res);
-    expect(local.get(BYOK_SECRETS_KEY)).toEqual(TW_ONLY);
+    expect(local.get(BYOK_SECRETS_KEY)).toEqual(LEGACY_TW_ONLY);
     expect(getActiveByokOpIdsForTests()).toEqual([]);
     // Determinate state (no Gemini key either way): record released, BYOK mode
     // judgement unchanged (public mode, as before the clear).
@@ -185,22 +193,22 @@ describe("SCENARIO-1: TwitterAPI.io-only entry, CLEAR with storage.local.remove 
   });
 
   it("worker: remove throws even though the entry vanished -> still ok:false (a throwing remove is never success)", async () => {
-    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: TW_ONLY });
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
     failByokRemove(chromeMock, local, true);
     expect(await clearMsg()).toEqual({ ok: false, error: "BYOK_CLEAR_FAILED", message: BYOK_CLEAR_FAILED_MESSAGE });
     expect(local.has(BYOK_SECRETS_KEY)).toBe(false);
   });
 
   it("primitive: clearByokSecrets rejects when remove throws", async () => {
-    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: TW_ONLY });
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
     failByokRemove(chromeMock, local);
     await expect(clearByokSecrets()).rejects.toThrow("IO error while removing");
   });
 
-  it("popup -> worker: shows the error, keeps the TwitterAPI.io key and every other input, never says 'cleared'", async () => {
-    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: TW_ONLY });
+  it("popup -> worker: shows the error, keeps every input, never says 'cleared'", async () => {
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
     failByokRemove(chromeMock, local);
-    const typed = { geminiApiKey: "", geminiModel: "", twitterApiIoKey: TW_ONLY.twitterApiIoKey };
+    const typed = { geminiApiKey: "", geminiModel: "gemini-2.5-pro" };
     const form = makeForm(typed);
 
     const res = await submitByokClearFromForm(form, workerSend);
@@ -220,7 +228,8 @@ describe("SCENARIO-1: TwitterAPI.io-only entry, CLEAR with storage.local.remove 
 
 describe("SCENARIO-2: CLEAR where remove does not error but the read-back still finds the entry", () => {
   for (const [label, stored] of [
-    ["TwitterAPI.io key only", TW_ONLY],
+    ["legacy TwitterAPI.io key only", LEGACY_TW_ONLY],
+    ["model only", MODEL_ONLY],
     ["with a Gemini key", FULL],
   ] as const) {
     it(`worker (${label}): ok:false BYOK_CLEAR_FAILED with the 'still present' message`, async () => {
@@ -245,7 +254,7 @@ describe("SCENARIO-2: CLEAR where remove does not error but the read-back still 
       const form = makeForm(stored);
       const res = await submitByokClearFromForm(form, workerSend);
       expect(res.ok).toBe(false);
-      expect(formValues(form)).toEqual(stored);
+      expect(formValues(form)).toEqual(formOf(stored));
       expect(form.status.textContent).toBe(BYOK_CLEAR_NOT_REMOVED_MESSAGE);
     });
   }
@@ -259,7 +268,7 @@ describe("SCENARIO-2: CLEAR where remove does not error but the read-back still 
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("entry replaced by a TwitterAPI.io-only remnant (Gemini key gone) is still a failed clear", async () => {
+  it("entry replaced by a model-only remnant (Gemini key gone) is still a failed clear", async () => {
     const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: FULL });
     chromeMock.storage.local.remove.mockImplementation(async (key: string | string[]) => {
       for (const k of Array.isArray(key) ? key : [key]) {
@@ -271,7 +280,7 @@ describe("SCENARIO-2: CLEAR where remove does not error but the read-back still 
   });
 
   it("read-back itself fails after remove: ok:false BYOK_STATE_UNCERTAIN, record kept as uncertain (fail closed)", async () => {
-    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: TW_ONLY });
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
     const realGet = chromeMock.storage.local.get.getMockImplementation()!;
     let broken = false;
     chromeMock.storage.local.remove.mockImplementation(async (key: string | string[]) => {
@@ -293,12 +302,12 @@ describe("SCENARIO-2: CLEAR where remove does not error but the read-back still 
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("baseline: a real removal of a TwitterAPI.io-only entry is confirmed by read-back", async () => {
-    const { local } = makeChrome({ [BYOK_SECRETS_KEY]: TW_ONLY });
-    const form = makeForm({ geminiApiKey: "", geminiModel: "", twitterApiIoKey: TW_ONLY.twitterApiIoKey });
+  it("baseline: a real removal of a legacy TwitterAPI.io-only entry is confirmed by read-back", async () => {
+    const { local } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
+    const form = makeForm({ geminiApiKey: "", geminiModel: "gemini-2.5-pro" });
     expect(await submitByokClearFromForm(form, workerSend)).toEqual({ ok: true, acknowledged: true, hasByokKey: false });
     expect(local.has(BYOK_SECRETS_KEY)).toBe(false);
-    expect(formValues(form)).toEqual({ geminiApiKey: "", geminiModel: "", twitterApiIoKey: "" });
+    expect(formValues(form)).toEqual({ geminiApiKey: "", geminiModel: "" });
     expect(form.status.textContent).toBe(BYOK_CLEARED_STATUS_TEXT);
     expect(byokFormHoldsUserInputForTests()).toBe(false);
     expect(await readByokSecretsStatus()).toMatchObject({ state: "absent", entryPresent: false });
@@ -313,8 +322,7 @@ describe("SCENARIO-3: SAVE where the read-back does not match the submitted valu
   const fieldCases: Array<[string, (v: Record<string, unknown>) => unknown]> = [
     ["geminiApiKey differs", (v) => ({ ...v, geminiApiKey: "gm-other-value-0000" })],
     ["geminiModel differs", (v) => ({ ...v, geminiModel: "gemini-2.5-flash-lite" })],
-    ["twitterApiIoKey differs", (v) => ({ ...v, twitterApiIoKey: "tw-other-value-0000" })],
-    ["twitterApiIoKey dropped", (v) => ({ ...v, twitterApiIoKey: "" })],
+    ["legacy twitterApiIoKey left behind", (v) => ({ ...v, twitterApiIoKey: "tw-other-value-0000" })],
     ["extra field", (v) => ({ ...v, injected: "x" })],
   ];
 
@@ -347,10 +355,10 @@ describe("SCENARIO-3: SAVE where the read-back does not match the submitted valu
     });
   }
 
-  it("worker: TwitterAPI.io-only save where set silently stores nothing -> ok:false (entry missing)", async () => {
+  it("worker: model-only save where set silently stores nothing -> ok:false (entry missing)", async () => {
     const { local, chromeMock } = makeChrome();
     tamperByokSet(chromeMock, local, () => undefined);
-    expect(await saveMsg(TW_ONLY)).toEqual({
+    expect(await saveMsg(MODEL_ONLY)).toEqual({
       ok: false,
       error: "BYOK_SAVE_FAILED",
       message: BYOK_SAVE_NOT_CONFIRMED_MESSAGE,
@@ -359,11 +367,11 @@ describe("SCENARIO-3: SAVE where the read-back does not match the submitted valu
   });
 
   it("worker: all-empty save (= remove the entry) where the entry is still there -> ok:false", async () => {
-    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: TW_ONLY });
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
     noopByokRemove(chromeMock, local);
-    const res = await saveMsg({ geminiApiKey: "", geminiModel: "", twitterApiIoKey: "" });
+    const res = await saveMsg({ geminiApiKey: "", geminiModel: "" });
     expect(res).toEqual({ ok: false, error: "BYOK_SAVE_FAILED", message: BYOK_SAVE_EMPTY_NOT_REMOVED_MESSAGE });
-    expect(local.get(BYOK_SECRETS_KEY)).toEqual(TW_ONLY);
+    expect(local.get(BYOK_SECRETS_KEY)).toEqual(LEGACY_TW_ONLY);
   });
 
   it("primitive: saveByokSecrets reports NOT_CONFIRMED on a field mismatch", async () => {
@@ -378,7 +386,7 @@ describe("SCENARIO-3: SAVE where the read-back does not match the submitted valu
 
   it("popup -> worker: save mismatch shows the error and keeps every typed input", async () => {
     const { local, chromeMock } = makeChrome();
-    tamperByokSet(chromeMock, local, (v) => ({ ...v, twitterApiIoKey: "tw-other-value-0000" }));
+    tamperByokSet(chromeMock, local, (v) => ({ ...v, geminiModel: "gemini-2.5-flash-lite" }));
     const form = makeForm(FULL);
     const res = await submitByokSaveFromForm(form, FULL.geminiModel, workerSend);
     expect(res).toMatchObject({ ok: false, error: "BYOK_SAVE_FAILED" });
@@ -389,9 +397,9 @@ describe("SCENARIO-3: SAVE where the read-back does not match the submitted valu
   });
 
   it("popup -> worker: all-empty save not removed shows the error and keeps the inputs", async () => {
-    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: TW_ONLY });
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
     noopByokRemove(chromeMock, local);
-    const typed = { geminiApiKey: "", geminiModel: "", twitterApiIoKey: "" };
+    const typed = { geminiApiKey: "", geminiModel: "" };
     const form = makeForm(typed);
     const res = await submitByokSaveFromForm(form, DEFAULT_GEMINI_MODEL, workerSend);
     expect(res.ok).toBe(false);
@@ -399,10 +407,10 @@ describe("SCENARIO-3: SAVE where the read-back does not match the submitted valu
     expect(form.status.textContent).toBe(BYOK_SAVE_EMPTY_NOT_REMOVED_MESSAGE);
   });
 
-  it("baseline: an exact read-back confirms the save (TwitterAPI.io-only and full)", async () => {
+  it("baseline: an exact read-back confirms the save (model-only and full)", async () => {
     const { local } = makeChrome();
-    expect(await saveMsg(TW_ONLY)).toEqual({ ok: true, acknowledged: true, hasByokKey: false });
-    expect(local.get(BYOK_SECRETS_KEY)).toEqual(TW_ONLY);
+    expect(await saveMsg(MODEL_ONLY)).toEqual({ ok: true, acknowledged: true, hasByokKey: false });
+    expect(local.get(BYOK_SECRETS_KEY)).toEqual(MODEL_ONLY);
     expect(await saveMsg(FULL)).toEqual({ ok: true, acknowledged: true, hasByokKey: true });
     expect(local.get(BYOK_SECRETS_KEY)).toEqual(FULL);
     expect(local.has(BYOK_TRANSITIONS_KEY)).toBe(false);
@@ -439,7 +447,7 @@ describe("Popup: any !res.ok keeps the inputs and never touches storage.local", 
 describe("verifyByokStorageEntry", () => {
   it("clear requires the whole entry to be undefined; save requires every field to match", () => {
     expect(verifyByokStorageEntry({ state: "missing" }, null).state).toBe("confirmed");
-    expect(verifyByokStorageEntry({ state: "present", raw: TW_ONLY }, null)).toMatchObject({
+    expect(verifyByokStorageEntry({ state: "present", raw: LEGACY_TW_ONLY }, null)).toMatchObject({
       state: "mismatch",
       reason: "STILL_PRESENT",
     });
@@ -447,10 +455,116 @@ describe("verifyByokStorageEntry", () => {
     expect(verifyByokStorageEntry({ state: "unknown" }, null).state).toBe("unknown");
     expect(verifyByokStorageEntry({ state: "present", raw: { ...FULL } }, FULL).state).toBe("confirmed");
     expect(verifyByokStorageEntry({ state: "missing" }, FULL)).toMatchObject({ state: "mismatch", reason: "MISSING" });
-    for (const field of ["geminiApiKey", "geminiModel", "twitterApiIoKey"] as const) {
+    for (const field of ["geminiApiKey", "geminiModel"] as const) {
       expect(
         verifyByokStorageEntry({ state: "present", raw: { ...FULL, [field]: "different" } }, FULL)
       ).toMatchObject({ state: "mismatch", reason: "FIELD_MISMATCH" });
     }
+    // A legacy field left behind is never "confirmed" (exact shape required).
+    expect(verifyByokStorageEntry({ state: "present", raw: LEGACY_FULL }, FULL)).toMatchObject({
+      state: "mismatch",
+      reason: "FIELD_MISMATCH",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 4 (v1.2): the legacy TwitterAPI.io key is purged on startup / update
+// ---------------------------------------------------------------------------
+
+describe("SCENARIO-4: v1.2 purges the legacy TwitterAPI.io key with read-back confirmation", () => {
+  it("Gemini key + legacy key: rewrites the entry to exactly the current fields, Gemini key byte-for-byte", async () => {
+    const { local, chromeMock, tabsSend } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_FULL });
+    const res = await purgeLegacyByokFields();
+    expect(res).toEqual({ ok: true, acknowledged: true, hasByokKey: true });
+    expectNoSecretLeak(res);
+    expect(local.get(BYOK_SECRETS_KEY)).toEqual(FULL);
+    expect(local.has(BYOK_TRANSITIONS_KEY)).toBe(false);
+    expect(chromeMock.storage.local.setAccessLevel).toHaveBeenCalledWith({ accessLevel: "TRUSTED_CONTEXTS" });
+    expect(chromeMock.storage.sync.set).not.toHaveBeenCalled();
+    expect(tabsSend).toHaveBeenLastCalledWith(4, { type: "SETTINGS_UPDATED", hasByokKey: true });
+    expect(getActiveByokOpIdsForTests()).toEqual([]);
+  });
+
+  it("legacy key only (no Gemini key, default model): the whole entry is removed and confirmed gone", async () => {
+    const { local } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
+    expect(await purgeLegacyByokFields()).toEqual({ ok: true, acknowledged: true, hasByokKey: false });
+    expect(local.has(BYOK_SECRETS_KEY)).toBe(false);
+    expect(await readByokSecretsStatus()).toMatchObject({ state: "absent", entryPresent: false });
+  });
+
+  it("legacy key + custom model only: keeps the model, drops the key", async () => {
+    const { local } = makeChrome({ [BYOK_SECRETS_KEY]: { ...MODEL_ONLY, twitterApiIoKey: "tw-x" } });
+    expect(await purgeLegacyByokFields()).toEqual({ ok: true, acknowledged: true, hasByokKey: false });
+    expect(local.get(BYOK_SECRETS_KEY)).toEqual(MODEL_ONLY);
+  });
+
+  it("nothing to purge (no entry / already clean): no write, no broadcast, returns null", async () => {
+    for (const initial of [{}, { [BYOK_SECRETS_KEY]: FULL }]) {
+      const { chromeMock, tabsSend } = makeChrome(initial);
+      expect(await purgeLegacyByokFields()).toBeNull();
+      expect(chromeMock.storage.local.set).not.toHaveBeenCalled();
+      expect(chromeMock.storage.local.remove).not.toHaveBeenCalled();
+      expect(tabsSend).not.toHaveBeenCalled();
+    }
+  });
+
+  it("read-back still finds the legacy key (set silently keeps it) -> ok:false, never a false success", async () => {
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_FULL });
+    tamperByokSet(chromeMock, local, (v) => ({ ...v, twitterApiIoKey: LEGACY_FULL.twitterApiIoKey }));
+    const res = await purgeLegacyByokFields();
+    expect(res).toEqual({ ok: false, error: "BYOK_SAVE_FAILED", message: BYOK_SAVE_NOT_CONFIRMED_MESSAGE });
+    expectNoSecretLeak(res);
+    // Gemini key still stored (BYOK mode unchanged): public lookups stay off.
+    const fetchSpy = vi.fn();
+    await handleBatchRatings(["2126661354790790904"], fetchSpy as never);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("remove throws for a legacy-only entry -> ok:false, entry kept (retried on the next startup)", async () => {
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_TW_ONLY });
+    failByokRemove(chromeMock, local);
+    expect(await purgeLegacyByokFields()).toMatchObject({ ok: false, error: "BYOK_SAVE_FAILED" });
+    expect(local.get(BYOK_SECRETS_KEY)).toEqual(LEGACY_TW_ONLY);
+    chromeMock.storage.local.remove.mockReset();
+    chromeMock.storage.local.remove.mockImplementation(async (key: string | string[]) => {
+      for (const k of Array.isArray(key) ? key : [key]) local.delete(k);
+    });
+    expect(await purgeLegacyByokFields()).toMatchObject({ ok: true });
+    expect(local.has(BYOK_SECRETS_KEY)).toBe(false);
+  });
+
+  it("decides inside the BYOK lock: a concurrent popup save is never overwritten with stale values", async () => {
+    const { local } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_FULL });
+    const NEW = { geminiApiKey: "gm-new-key-1111", geminiModel: "gemini-2.5-flash" };
+    const [saved] = await Promise.all([saveMsg(NEW), purgeLegacyByokFields(), purgeLegacyByokFields()]);
+    expect(saved).toMatchObject({ ok: true });
+    expect(local.get(BYOK_SECRETS_KEY)).toEqual(NEW);
+  });
+
+  it("runs automatically from initBackgroundListeners (startup) and on onInstalled / onStartup", async () => {
+    const { local, chromeMock } = makeChrome({ [BYOK_SECRETS_KEY]: LEGACY_FULL });
+    const listeners: Record<string, Array<() => void>> = { installed: [], startup: [] };
+    Object.assign(chromeMock.runtime, {
+      onInstalled: { addListener: (fn: () => void) => listeners.installed.push(fn) },
+      onStartup: { addListener: (fn: () => void) => listeners.startup.push(fn) },
+      onMessage: { addListener: vi.fn() },
+    });
+    const flush = async () => {
+      for (let i = 0; i < 50; i += 1) await new Promise((r) => setTimeout(r, 0));
+    };
+    initBackgroundListeners();
+    await flush();
+    expect(local.get(BYOK_SECRETS_KEY)).toEqual(FULL);
+
+    // An update re-delivering a legacy entry (e.g. restored profile) is purged again.
+    local.set(BYOK_SECRETS_KEY, LEGACY_FULL);
+    listeners.installed.forEach((fn) => fn());
+    await flush();
+    expect(local.get(BYOK_SECRETS_KEY)).toEqual(FULL);
+    local.set(BYOK_SECRETS_KEY, LEGACY_TW_ONLY);
+    listeners.startup.forEach((fn) => fn());
+    await flush();
+    expect(local.has(BYOK_SECRETS_KEY)).toBe(false);
   });
 });

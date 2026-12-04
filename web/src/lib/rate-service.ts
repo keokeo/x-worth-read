@@ -16,7 +16,6 @@ import { getInflightEntry, registerInflightTask } from "./inflight";
 import {
   assertPersistableRating,
   computeLayer1Metrics,
-  filterWaterReplies,
   isPersistableRating,
   ModelOutputInvalidError,
 } from "./layer1";
@@ -36,20 +35,8 @@ import {
 } from "./ratelimit";
 
 export { ClientIpUnavailableError, DatabaseTimeoutError, ModelOutputInvalidError, PipelineTimeoutError };
-import {
-  fetchRepliesGracefully,
-  getDefaultRepliesProvider,
-  REPLIES_TIMEOUT_MS,
-  type RepliesProvider,
-} from "./replies";
-import type {
-  FetchedTweet,
-  FilteredRepliesResult,
-  Layer1Metrics,
-  RateApiResponse,
-  RatingRecord,
-  RepliesFetchResult,
-} from "./types";
+import { SCORING_VERSION } from "../shared/scoring";
+import type { FetchedTweet, RateApiResponse, RatingRecord } from "./types";
 import {
   MODEL_CALL_TIMEOUT_MS,
   rateTweetWithVertex,
@@ -62,14 +49,14 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
  * Absolute wall-clock budget for one /api/rate request (Vercel maxDuration = 60s).
  * `deadlineMs = requestStartedAt + RATE_PIPELINE_BUDGET_MS` is computed ONCE and
  * threaded through every stage: cache read, quota reservation, FxTwitter,
- * Replies, model call (all attempts + backoffs) and the final DB write.
+ * model call (all attempts + backoffs) and the final DB write.
  */
 export const RATE_PIPELINE_BUDGET_MS = 50_000;
 
 /**
  * Time kept free at the end of the pipeline for the DB write of the finished
- * rating (or, on failure, the quota refund). Upstream stages (FxTwitter, Replies,
- * model) must finish by `deadlineMs - DB_FINALIZE_RESERVE_MS`.
+ * rating (or, on failure, the quota refund). Upstream stages (FxTwitter, model)
+ * must finish by `deadlineMs - DB_FINALIZE_RESERVE_MS`.
  */
 export const DB_FINALIZE_RESERVE_MS = 6_000;
 
@@ -118,9 +105,6 @@ export interface RateTweetDependencies {
   ) => Promise<FetchedTweet>;
   rateTweet?: (params: {
     tweet: FetchedTweet;
-    metrics: Layer1Metrics;
-    repliesResult: RepliesFetchResult;
-    filteredReplies: FilteredRepliesResult;
     timeoutBudgetMs?: number;
     /** Absolute upstream deadline (pipeline deadline minus DB finalize reserve). */
     deadlineMs?: number;
@@ -167,7 +151,6 @@ export async function rateOrGetCachedTweet(params: {
   probeLimit?: number;
   now?: Date;
   storage?: StorageBackend;
-  repliesProvider?: RepliesProvider;
   deps?: RateTweetDependencies;
   /** Injectable monotonic clock for tests; defaults to Date.now. */
   clock?: () => number;
@@ -186,7 +169,6 @@ export async function rateOrGetCachedTweet(params: {
       () => new DatabaseTimeoutError(op)
     );
   const storage = params.storage ?? getStorage();
-  const repliesProvider = params.repliesProvider ?? getDefaultRepliesProvider();
   const fetchTweet = params.deps?.fetchTweet ?? fetchTweetFromFxTwitter;
   const rateTweet = params.deps?.rateTweet ?? rateTweetWithVertex;
 
@@ -413,8 +395,8 @@ export async function rateOrGetCachedTweet(params: {
   }
 
   // 5. Register single-flight upstream task synchronously (no await before this).
-  // Strictly sequence free FxTwitter eligibility verification BEFORE calling any
-  // paid replies provider or Vertex AI so 404 / short-post 422 never incur paid costs.
+  // Strictly sequence free FxTwitter eligibility verification BEFORE calling the
+  // paid model so 404 / short-post 422 never incur paid costs.
   const entry = registerInflightTask(
     params.tweetId,
     isOwner ? null : ipQuotaKey,
@@ -438,25 +420,8 @@ export async function rateOrGetCachedTweet(params: {
         throw new NotLongFormError();
       }
 
-      // Replies: bounded by min(10s, time left); degrades gracefully (never fails
-      // the request) and is skipped entirely when the budget is already gone.
-      const repliesLeftMs = remainingUntil(upstreamDeadlineMs);
-      const repliesResult: RepliesFetchResult =
-        repliesLeftMs >= MIN_STAGE_TIME_MS
-          ? await fetchRepliesGracefully(params.tweetId, repliesProvider, 20, {
-              timeoutMs: Math.min(REPLIES_TIMEOUT_MS, repliesLeftMs),
-            })
-          : {
-              source: "unavailable",
-              reason: "评论数据源请求超时或连接失败，已自动降级为中性保守评分",
-              replies: [],
-            };
-
+      // Display metadata only (read time, public counts) — never passed to the model.
       const metrics = computeLayer1Metrics(tweet.content, tweet.metrics);
-      const filteredReplies = filterWaterReplies(
-        repliesResult.replies,
-        tweet.author_handle
-      );
 
       // Model (incl. retries/backoffs): capped by the same absolute upstream deadline.
       const modelBudgetMs = Math.min(
@@ -466,9 +431,6 @@ export async function rateOrGetCachedTweet(params: {
       const vertexResult = await withTimeout(
         rateTweet({
           tweet,
-          metrics,
-          repliesResult,
-          filteredReplies,
           timeoutBudgetMs: modelBudgetMs,
           deadlineMs: upstreamDeadlineMs,
           clock,
@@ -491,6 +453,7 @@ export async function rateOrGetCachedTweet(params: {
         char_len: metrics.char_len,
         estimated_read_mins: metrics.estimated_read_mins,
         metrics,
+        scoring_version: SCORING_VERSION,
         grade: vertexResult.normalized.grade,
         total_score: vertexResult.normalized.total_score,
         breakdown: vertexResult.normalized.breakdown,
@@ -498,12 +461,7 @@ export async function rateOrGetCachedTweet(params: {
         penalty_total: vertexResult.normalized.penalty_total,
         tags: vertexResult.normalized.tags,
         verdict: vertexResult.normalized.verdict,
-        reply_sentiment: vertexResult.normalized.reply_sentiment,
         unique_value: vertexResult.normalized.unique_value,
-        replies_source: repliesResult.source,
-        replies_notice: repliesResult.reason ?? null,
-        water_reply_count: filteredReplies.water_reply_count,
-        substantive_reply_count: filteredReplies.substantive_reply_count,
         model: vertexResult.model,
         usage: vertexResult.usage,
         rated_at: now.toISOString(),

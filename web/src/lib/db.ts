@@ -2,14 +2,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseTimeoutError, withTimeout } from "./deadline";
 import { isPersistableRating } from "./layer1";
-import { computePenaltyTotal, normalizePenalties, type RatingPenalty } from "../shared/scoring";
+import {
+  LEGACY_V11_REPLY_FIELDS,
+  normalizePenalties,
+  resolveRecordScore,
+  SCORING_VERSION,
+  toLegacyBreakdown,
+  type RatingPenalty,
+} from "../shared/scoring";
 import type {
   Layer1Metrics,
   LeaderboardResponse,
   ModelUsage,
   RatingGrade,
   RatingRecord,
-  RepliesSource,
 } from "./types";
 
 export interface LeaderboardQuery {
@@ -140,16 +146,16 @@ interface RatingRow {
   metrics_20: number;
   tags_json: string;
   verdict: string;
-  reply_sentiment: string;
   unique_value: string;
-  replies_source: string;
-  replies_notice: string | null;
-  water_reply_count: number;
-  substantive_reply_count: number;
   model: string;
   usage_json: string | null;
   /** v1.1 新增可空列；旧行为 NULL / 缺失（列尚未迁移时 SELECT * 不含该键）。 */
   penalties_json?: string | null;
+  /** v1.2 新增可空列：NULL / 缺失 = v1 旧口径；2 = 当前口径（见 ratingWriteValues）。 */
+  scoring_version?: number | string | null;
+  /** v1.2 新增可空列：正文三个子维度 JSON；旧行为 NULL。 */
+  content_parts_json?: string | null;
+  reply_sentiment?: string | null;
   rated_at: string;
   expires_at: string;
 }
@@ -169,8 +175,40 @@ function serializePenalties(record: Pick<RatingRecord, "penalties">): string {
   return JSON.stringify(normalizePenalties(record.penalties));
 }
 
+/**
+ * 读出时确定性换算到当前口径，绝不改库里的原始数据：
+ * - v2 行（scoring_version = 2）：content = content_45 + replies_35 + metrics_20（写入时的
+ *   兼容拆分），子维度取 content_parts_json，总分 / 等级须与新公式一致；
+ * - v1 旧行（NULL）：先按旧公式对账，再 content = round(content_45 × 100 / 45)、丢弃
+ *   评论与互动分，按新公式重算总分与等级（好文榜按换算后的分排序）。
+ * 对账失败 / 未知口径 → 抛错，该行不被公开服务。
+ */
 function rowToRecord(row: RatingRow): RatingRecord {
   const penalties = parseStoredPenalties(row.penalties_json);
+  // A pre-v1.2 instance (rolling deploy / rollback) that re-rates a tweet upserts
+  // v1 columns but leaves scoring_version untouched. Only rows that also carry
+  // the fixed v1.2 reply notice (old code always writes model text there) are
+  // read as current-scale; anything else is v1 data and gets converted.
+  const isLegacy =
+    row.scoring_version === null ||
+    row.scoring_version === undefined ||
+    row.reply_sentiment !== LEGACY_V11_REPLY_FIELDS.reply_sentiment;
+  const c45 = Number(row.content_45);
+  const r35 = Number(row.replies_35);
+  const m20 = Number(row.metrics_20);
+  const score = resolveRecordScore({
+    scoring_version: isLegacy ? undefined : Number(row.scoring_version),
+    grade: row.grade,
+    total_score: Number(row.total_score),
+    breakdown: isLegacy
+      ? { content_45: c45, replies_35: r35, metrics_20: m20 }
+      : {
+          content: c45 + r35 + m20,
+          parts: row.content_parts_json ? (JSON.parse(row.content_parts_json) as unknown) : null,
+        },
+    penalties,
+  });
+  if (!score) throw new Error("inconsistent rating row");
   return {
     tweet_id: row.tweet_id,
     url: row.url,
@@ -182,28 +220,59 @@ function rowToRecord(row: RatingRow): RatingRecord {
     char_len: Number(row.char_len),
     estimated_read_mins: Number(row.estimated_read_mins),
     metrics: JSON.parse(row.metrics_json) as Layer1Metrics,
-    grade: row.grade as RatingGrade,
-    total_score: Number(row.total_score),
-    breakdown: {
-      content_45: Number(row.content_45),
-      replies_35: Number(row.replies_35),
-      metrics_20: Number(row.metrics_20),
-    },
+    scoring_version: SCORING_VERSION,
+    grade: score.grade,
+    total_score: score.total_score,
+    breakdown: score.breakdown,
     penalties,
-    penalty_total: computePenaltyTotal(penalties),
+    penalty_total: score.penalty_total,
     tags: JSON.parse(row.tags_json) as string[],
     verdict: row.verdict,
-    reply_sentiment: row.reply_sentiment,
     unique_value: row.unique_value,
-    replies_source: row.replies_source as RepliesSource,
-    replies_notice: row.replies_notice ?? null,
-    water_reply_count: Number(row.water_reply_count || 0),
-    substantive_reply_count: Number(row.substantive_reply_count || 0),
     model: row.model,
     usage: row.usage_json ? (JSON.parse(row.usage_json) as ModelUsage) : null,
     rated_at: row.rated_at,
     expires_at: row.expires_at,
   };
+}
+
+/** ratings 表写入列（顺序即参数顺序；SQLite 与 Postgres 共用一份 upsert）。 */
+const RATING_WRITE_COLUMNS = [
+  "tweet_id", "url", "author_name", "author_handle", "author_avatar",
+  "title", "is_article", "char_len", "estimated_read_mins", "metrics_json",
+  "grade", "total_score", "content_45", "replies_35", "metrics_20",
+  "tags_json", "verdict", "reply_sentiment", "unique_value",
+  "replies_source", "replies_notice", "water_reply_count", "substantive_reply_count",
+  "model", "usage_json", "rated_at", "expires_at", "penalties_json", "scoring_version",
+  "content_parts_json",
+] as const;
+
+function buildRatingUpsertSql(placeholder: (index: number) => string): string {
+  const cols = RATING_WRITE_COLUMNS;
+  return `INSERT INTO ratings (${cols.join(", ")})
+    VALUES (${cols.map((_, i) => placeholder(i)).join(", ")})
+    ON CONFLICT(tweet_id) DO UPDATE SET
+    ${cols.slice(1).map((c) => `${c} = excluded.${c}`).join(", ")}`;
+}
+
+/**
+ * 当前口径记录 → 行参数。旧的 NOT NULL 列保持回滚安全：content_45 / replies_35 /
+ * metrics_20 存兼容拆分（和恰等于 content），评论列存固定说明，
+ * 因此回滚到 v1.1 后端时这些行仍能按旧公式对账、总分一致。
+ */
+function ratingWriteValues(record: RatingRecord, isArticle: boolean | number): unknown[] {
+  const legacy = toLegacyBreakdown(record.breakdown);
+  const replies = LEGACY_V11_REPLY_FIELDS;
+  return [
+    record.tweet_id, record.url, record.author_name, record.author_handle, record.author_avatar,
+    record.title, isArticle, record.char_len, record.estimated_read_mins, JSON.stringify(record.metrics),
+    record.grade, record.total_score, legacy.content_45, legacy.replies_35, legacy.metrics_20,
+    JSON.stringify(record.tags), record.verdict, replies.reply_sentiment, record.unique_value,
+    replies.replies_source, replies.replies_notice, replies.water_reply_count, replies.substantive_reply_count,
+    record.model, record.usage ? JSON.stringify(record.usage) : null, record.rated_at, record.expires_at,
+    serializePenalties(record), SCORING_VERSION,
+    record.breakdown.parts ? JSON.stringify(record.breakdown.parts) : null,
+  ];
 }
 
 /** Public read guard: hides expired rows, non-X-Article legacy rows, and incomplete/default C-0 rows. */
@@ -374,7 +443,9 @@ export class SqliteStorage implements StorageBackend {
         usage_json TEXT,
         rated_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
-        penalties_json TEXT
+        penalties_json TEXT,
+        scoring_version INTEGER,
+        content_parts_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_ratings_grade_score ON ratings (grade, total_score DESC);
       CREATE INDEX IF NOT EXISTS idx_ratings_rated_at ON ratings (rated_at DESC);
@@ -397,14 +468,20 @@ export class SqliteStorage implements StorageBackend {
       );
     `);
     this.ensureGlobalDailyCountersSchema();
-    this.ensureRatingsPenaltiesColumn();
+    this.ensureRatingsNullableColumns();
   }
 
   /** SQLite 无 ADD COLUMN IF NOT EXISTS：先查表结构，缺列才加（幂等、只加可空列）。 */
-  private ensureRatingsPenaltiesColumn(): void {
+  private ensureRatingsNullableColumns(): void {
     const cols = this.db.prepare(`PRAGMA table_info(ratings)`).all() as Array<{ name?: string }>;
-    if (!cols.some((c) => c.name === "penalties_json")) {
-      this.db.exec(`ALTER TABLE ratings ADD COLUMN penalties_json TEXT;`);
+    for (const [name, type] of [
+      ["penalties_json", "TEXT"],
+      ["scoring_version", "INTEGER"],
+      ["content_parts_json", "TEXT"],
+    ] as const) {
+      if (!cols.some((c) => c.name === name)) {
+        this.db.exec(`ALTER TABLE ratings ADD COLUMN ${name} ${type};`);
+      }
     }
   }
 
@@ -449,81 +526,9 @@ export class SqliteStorage implements StorageBackend {
   }
 
   async saveRating(record: RatingRecord, _options?: StorageCallOptions): Promise<void> {
-    const stmt = this.db.prepare(`
-      INSERT INTO ratings (
-        tweet_id, url, author_name, author_handle, author_avatar,
-        title, is_article, char_len, estimated_read_mins, metrics_json,
-        grade, total_score, content_45, replies_35, metrics_20,
-        tags_json, verdict, reply_sentiment, unique_value,
-        replies_source, replies_notice, water_reply_count, substantive_reply_count,
-        model, usage_json, rated_at, expires_at, penalties_json
-      ) VALUES (
-        ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?,
-        ?, ?, ?, ?,
-        ?, ?, ?, ?,
-        ?, ?, ?, ?, ?
-      )
-      ON CONFLICT(tweet_id) DO UPDATE SET
-        url = excluded.url,
-        author_name = excluded.author_name,
-        author_handle = excluded.author_handle,
-        author_avatar = excluded.author_avatar,
-        title = excluded.title,
-        is_article = excluded.is_article,
-        char_len = excluded.char_len,
-        estimated_read_mins = excluded.estimated_read_mins,
-        metrics_json = excluded.metrics_json,
-        grade = excluded.grade,
-        total_score = excluded.total_score,
-        content_45 = excluded.content_45,
-        replies_35 = excluded.replies_35,
-        metrics_20 = excluded.metrics_20,
-        tags_json = excluded.tags_json,
-        verdict = excluded.verdict,
-        reply_sentiment = excluded.reply_sentiment,
-        unique_value = excluded.unique_value,
-        replies_source = excluded.replies_source,
-        replies_notice = excluded.replies_notice,
-        water_reply_count = excluded.water_reply_count,
-        substantive_reply_count = excluded.substantive_reply_count,
-        model = excluded.model,
-        usage_json = excluded.usage_json,
-        rated_at = excluded.rated_at,
-        expires_at = excluded.expires_at,
-        penalties_json = excluded.penalties_json
-    `);
-    stmt.run(
-      record.tweet_id,
-      record.url,
-      record.author_name,
-      record.author_handle,
-      record.author_avatar,
-      record.title,
-      record.is_article ? 1 : 0,
-      record.char_len,
-      record.estimated_read_mins,
-      JSON.stringify(record.metrics),
-      record.grade,
-      record.total_score,
-      record.breakdown.content_45,
-      record.breakdown.replies_35,
-      record.breakdown.metrics_20,
-      JSON.stringify(record.tags),
-      record.verdict,
-      record.reply_sentiment,
-      record.unique_value,
-      record.replies_source,
-      record.replies_notice,
-      record.water_reply_count,
-      record.substantive_reply_count,
-      record.model,
-      record.usage ? JSON.stringify(record.usage) : null,
-      record.rated_at,
-      record.expires_at,
-      serializePenalties(record)
-    );
+    this.db
+      .prepare(buildRatingUpsertSql(() => "?"))
+      .run(...ratingWriteValues(record, record.is_article ? 1 : 0));
   }
 
   async listLeaderboard(query: LeaderboardQuery = {}): Promise<LeaderboardResponse> {
@@ -805,9 +810,13 @@ const PG_SCHEMA_SQL = `
     usage_json TEXT,
     rated_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    penalties_json TEXT
+    penalties_json TEXT,
+    scoring_version INTEGER,
+    content_parts_json TEXT
   );
   ALTER TABLE ratings ADD COLUMN IF NOT EXISTS penalties_json TEXT;
+  ALTER TABLE ratings ADD COLUMN IF NOT EXISTS scoring_version INTEGER;
+  ALTER TABLE ratings ADD COLUMN IF NOT EXISTS content_parts_json TEXT;
   CREATE INDEX IF NOT EXISTS idx_ratings_expires_at ON ratings (expires_at);
   CREATE TABLE IF NOT EXISTS rate_limits (
     quota_key TEXT NOT NULL,
@@ -1111,81 +1120,8 @@ export class PostgresStorage implements StorageBackend {
       "saveRating",
       async (query) => {
         await query(
-      `
-      INSERT INTO ratings (
-        tweet_id, url, author_name, author_handle, author_avatar,
-        title, is_article, char_len, estimated_read_mins, metrics_json,
-        grade, total_score, content_45, replies_35, metrics_20,
-        tags_json, verdict, reply_sentiment, unique_value,
-        replies_source, replies_notice, water_reply_count, substantive_reply_count,
-        model, usage_json, rated_at, expires_at, penalties_json
-      ) VALUES (
-        $1, $2, $3, $4, $5,
-        $6, $7, $8, $9, $10,
-        $11, $12, $13, $14, $15,
-        $16, $17, $18, $19,
-        $20, $21, $22, $23,
-        $24, $25, $26, $27, $28
-      )
-      ON CONFLICT(tweet_id) DO UPDATE SET
-        url = EXCLUDED.url,
-        author_name = EXCLUDED.author_name,
-        author_handle = EXCLUDED.author_handle,
-        author_avatar = EXCLUDED.author_avatar,
-        title = EXCLUDED.title,
-        is_article = EXCLUDED.is_article,
-        char_len = EXCLUDED.char_len,
-        estimated_read_mins = EXCLUDED.estimated_read_mins,
-        metrics_json = EXCLUDED.metrics_json,
-        grade = EXCLUDED.grade,
-        total_score = EXCLUDED.total_score,
-        content_45 = EXCLUDED.content_45,
-        replies_35 = EXCLUDED.replies_35,
-        metrics_20 = EXCLUDED.metrics_20,
-        tags_json = EXCLUDED.tags_json,
-        verdict = EXCLUDED.verdict,
-        reply_sentiment = EXCLUDED.reply_sentiment,
-        unique_value = EXCLUDED.unique_value,
-        replies_source = EXCLUDED.replies_source,
-        replies_notice = EXCLUDED.replies_notice,
-        water_reply_count = EXCLUDED.water_reply_count,
-        substantive_reply_count = EXCLUDED.substantive_reply_count,
-        model = EXCLUDED.model,
-        usage_json = EXCLUDED.usage_json,
-        rated_at = EXCLUDED.rated_at,
-        expires_at = EXCLUDED.expires_at,
-        penalties_json = EXCLUDED.penalties_json
-`,
-      [
-        record.tweet_id,
-        record.url,
-        record.author_name,
-        record.author_handle,
-        record.author_avatar,
-        record.title,
-        record.is_article,
-        record.char_len,
-        record.estimated_read_mins,
-        JSON.stringify(record.metrics),
-        record.grade,
-        record.total_score,
-        record.breakdown.content_45,
-        record.breakdown.replies_35,
-        record.breakdown.metrics_20,
-        JSON.stringify(record.tags),
-        record.verdict,
-        record.reply_sentiment,
-        record.unique_value,
-        record.replies_source,
-        record.replies_notice,
-        record.water_reply_count,
-        record.substantive_reply_count,
-        record.model,
-        record.usage ? JSON.stringify(record.usage) : null,
-        record.rated_at,
-        record.expires_at,
-        serializePenalties(record),
-      ]
+          buildRatingUpsertSql((i) => `$${i + 1}`),
+          ratingWriteValues(record, record.is_article)
         );
         await query("COMMIT");
       },

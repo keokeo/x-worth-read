@@ -6,6 +6,7 @@ import {
 import { corsJson, corsOptions, guardApiRequest } from "@/lib/cors";
 import { getStorage } from "@/lib/db";
 import { sanitizeTweetIdBatch } from "@/lib/validation";
+import { toWireRecord } from "@/lib/wire";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -51,7 +52,10 @@ export async function POST(request: Request) {
   try {
     const storage = getStorage();
     const ratings = await storage.getRatingsBatch(tweetIds);
-    return corsJson(request, { ratings }, { status: 200 });
+    const wire = Object.fromEntries(
+      Object.entries(ratings).map(([id, record]) => [id, toWireRecord(record)])
+    );
+    return corsJson(request, { ratings: wire }, { status: 200 });
   } catch {
     logSafeApiError({
       requestId,

@@ -22,21 +22,12 @@ import {
   buildIpQuotaKey,
   getDayKey,
 } from "../ratelimit";
-import { fetchRepliesGracefully, type RepliesProvider } from "../replies";
-import type { FetchedTweet, RepliesFetchResult } from "../types";
+import type { FetchedTweet } from "../types";
 import { rateTweetWithVertex, type VertexRatingResult } from "../vertex";
 
 const upstreamMockHandlers = vi.hoisted(() => ({
   fetchTweet: null as
     | ((tweetId: string, options?: { timeoutMs?: number }) => Promise<FetchedTweet>)
-    | null,
-  fetchReplies: null as
-    | ((
-        tweetId: string,
-        provider?: RepliesProvider,
-        limit?: number,
-        options?: { timeoutMs?: number }
-      ) => Promise<RepliesFetchResult>)
     | null,
   rateTweet: null as (() => Promise<VertexRatingResult>) | null,
 }));
@@ -56,21 +47,6 @@ vi.mock("../fxtwitter", async (importOriginal) => {
   };
 });
 
-vi.mock("../replies", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../replies")>();
-  return {
-    ...actual,
-    fetchRepliesGracefully: vi.fn(
-      async (...args: Parameters<typeof actual.fetchRepliesGracefully>) => {
-        if (upstreamMockHandlers.fetchReplies) {
-          return upstreamMockHandlers.fetchReplies(...args);
-        }
-        return actual.fetchRepliesGracefully(...args);
-      }
-    ),
-  };
-});
-
 vi.mock("../vertex", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../vertex")>();
   return {
@@ -85,14 +61,6 @@ vi.mock("../vertex", async (importOriginal) => {
     ),
   };
 });
-
-const NOOP_REPLIES: RepliesProvider = {
-  name: "noop",
-  isConfigured: () => false,
-  async fetchReplies() {
-    return { source: "unavailable", reason: "mock", replies: [] };
-  },
-};
 
 function makeFakeTweet(tweetId: string): FetchedTweet {
   return {
@@ -123,10 +91,9 @@ function makeFakeVertexResult(): VertexRatingResult {
       raw_total: 88,
       penalty_total: 0,
       penalties: [],
-      breakdown: { content_45: 42, replies_35: 27, metrics_20: 19 },
+      breakdown: { content: 88, parts: { evidence: 35, density: 31, honesty: 22 } },
       tags: ["硬核实测", "可复现"],
       verdict: "一手实测含金量很高。",
-      reply_sentiment: "样本评论稀疏/未展开。",
       unique_value: "给出了完整参数与脚本。",
     },
     model: "gemini-4-hydrogen",
@@ -174,7 +141,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
       globalLimit: 100,
       now,
       storage,
-      repliesProvider: NOOP_REPLIES,
       deps,
     });
     expect(first.cached).toBe(false);
@@ -192,7 +158,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         globalLimit: 100,
         now,
         storage,
-        repliesProvider: NOOP_REPLIES,
         deps,
       });
       expect(hit.cached).toBe(true);
@@ -234,7 +199,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
           globalLimit: 100,
           now,
           storage: storage!,
-          repliesProvider: NOOP_REPLIES,
           deps,
         })
       )
@@ -298,7 +262,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         globalLimit: 100,
         now,
         storage: storage!,
-        repliesProvider: NOOP_REPLIES,
         deps,
       })
     );
@@ -315,7 +278,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
       globalLimit: 100,
       now,
       storage,
-      repliesProvider: NOOP_REPLIES,
       deps,
     });
 
@@ -354,7 +316,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         globalLimit: 3,
         now,
         storage,
-        repliesProvider: NOOP_REPLIES,
         deps,
       });
     }
@@ -369,7 +330,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         globalLimit: 3,
         now,
         storage,
-        repliesProvider: NOOP_REPLIES,
         deps,
       })
     ).rejects.toMatchObject({
@@ -389,7 +349,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
       globalLimit: 3,
       now,
       storage,
-      repliesProvider: NOOP_REPLIES,
       deps,
     });
     expect(ownerRes.quota.bypassed).toBe(true);
@@ -413,7 +372,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
           probeLimit: 6,
           now,
           storage,
-          repliesProvider: NOOP_REPLIES,
           deps: {
             fetchTweet: async () => {
               throw new NotLongFormError();
@@ -438,7 +396,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         probeLimit: 6,
         now,
         storage,
-        repliesProvider: NOOP_REPLIES,
         deps: {
           fetchTweet: async () => {
             throw new NotLongFormError();
@@ -462,7 +419,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         probeLimit: 15,
         now,
         storage,
-        repliesProvider: NOOP_REPLIES,
         deps: {
           fetchTweet: async () => {
             throw new TweetNotFoundError();
@@ -476,19 +432,10 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
     ).toBe(1);
   });
 
-  it("verifies free FxTwitter eligibility sequentially BEFORE calling paid replies provider or Vertex AI (0 paid calls on 422/404)", async () => {
+  it("verifies free FxTwitter eligibility sequentially BEFORE calling the paid model (0 paid calls on 422/404)", async () => {
     storage = new SqliteStorage(":memory:");
     const now = new Date("2026-12-03T10:00:00Z");
 
-    const fetchRepliesMock = vi.fn(async () => ({
-      source: "twitterapi.io" as const,
-      replies: [],
-    }));
-    const paidRepliesProvider: RepliesProvider = {
-      name: "mock-paid-replies",
-      isConfigured: () => true,
-      fetchReplies: fetchRepliesMock,
-    };
     const rateTweetMock = vi.fn(async () => makeFakeVertexResult());
 
     // Case 1: 422 NotLongFormError thrown by FxTwitter
@@ -502,7 +449,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         globalHardLimit: 150,
         now,
         storage,
-        repliesProvider: paidRepliesProvider,
         deps: {
           fetchTweet: async () => {
             throw new NotLongFormError();
@@ -511,7 +457,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         },
       })
     ).rejects.toBeInstanceOf(NotLongFormError);
-    expect(fetchRepliesMock).toHaveBeenCalledTimes(0);
     expect(rateTweetMock).toHaveBeenCalledTimes(0);
 
     // Case 2: Non-article long post (>500 chars, is_article=false) returned directly by fetchTweet
@@ -525,7 +470,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         globalHardLimit: 150,
         now,
         storage,
-        repliesProvider: paidRepliesProvider,
         deps: {
           fetchTweet: async (id: string) => ({
             ...makeFakeTweet(id),
@@ -536,7 +480,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         },
       })
     ).rejects.toBeInstanceOf(NotLongFormError);
-    expect(fetchRepliesMock).toHaveBeenCalledTimes(0);
     expect(rateTweetMock).toHaveBeenCalledTimes(0);
     expect(
       await storage.getCachedRating("2126661354790785702", now.toISOString())
@@ -553,7 +496,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         globalHardLimit: 150,
         now,
         storage,
-        repliesProvider: paidRepliesProvider,
         deps: {
           fetchTweet: async () => {
             throw new TweetNotFoundError();
@@ -562,19 +504,10 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         },
       })
     ).rejects.toBeInstanceOf(TweetNotFoundError);
-    expect(fetchRepliesMock).toHaveBeenCalledTimes(0);
     expect(rateTweetMock).toHaveBeenCalledTimes(0);
 
-    // Case 4: Eligible long-form tweet invokes fetchTweet -> fetchReplies -> rateTweet strictly sequentially
+    // Case 4: Eligible long-form tweet invokes fetchTweet -> rateTweet strictly sequentially
     const order: string[] = [];
-    const orderedRepliesProvider: RepliesProvider = {
-      name: "ordered-replies",
-      isConfigured: () => true,
-      async fetchReplies() {
-        order.push("replies:start");
-        return { source: "twitterapi.io", replies: [] };
-      },
-    };
     await rateOrGetCachedTweet({
       tweetId: "2126661354790785704",
       ip: "203.0.113.70",
@@ -584,7 +517,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
       globalHardLimit: 150,
       now,
       storage,
-      repliesProvider: orderedRepliesProvider,
       deps: {
         fetchTweet: async (id: string) => {
           order.push("fxtwitter:start");
@@ -601,7 +533,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
     expect(order).toEqual([
       "fxtwitter:start",
       "fxtwitter:end",
-      "replies:start",
       "vertex:start",
     ]);
   });
@@ -620,7 +551,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
       expectedOwnerToken: "owner-secret",
       now,
       storage,
-      repliesProvider: NOOP_REPLIES,
       deps: {
         fetchTweet: async (id) => makeFakeTweet(id),
         rateTweet: async () => makeFakeVertexResult(),
@@ -648,7 +578,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
           probeLimit: 15,
           now,
           storage,
-          repliesProvider: NOOP_REPLIES,
           deps: {
             fetchTweet: async () => {
               upstreamCalls += 1;
@@ -678,7 +607,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
         probeLimit: 15,
         now,
         storage,
-        repliesProvider: NOOP_REPLIES,
         deps: {
           fetchTweet: async (id) => {
             upstreamCalls += 1;
@@ -704,7 +632,6 @@ describe("P1-1: Atomic rate limiting, concurrency, single-flight, and global cap
       globalHardLimit: 3,
       now,
       storage,
-      repliesProvider: NOOP_REPLIES,
       deps: {
         fetchTweet: async (id) => {
           upstreamCalls += 1;
@@ -827,10 +754,9 @@ describe("P2-1: HTTP redirect blocking & Vertex x-goog-api-key header auth", () 
                       text: JSON.stringify({
                         grade: "A",
                         total_score: 80,
-                        breakdown: { content_45: 36, replies_35: 26, metrics_20: 18 },
+                        breakdown: { evidence: 32, density: 28, honesty: 20 },
                         tags: ["实测"],
                         verdict: "质量不错。",
-                        reply_sentiment: "样本评论稀疏/未展开。",
                         unique_value: "值得精读。",
                       }),
                     },
@@ -851,21 +777,6 @@ describe("P2-1: HTTP redirect blocking & Vertex x-goog-api-key header auth", () 
     const tweet = makeFakeTweet("2126661354790785099");
     const result = await rateTweetWithVertex({
       tweet,
-      metrics: {
-        ...tweet.metrics,
-        char_len: tweet.content.length,
-        estimated_read_mins: 2,
-        bookmark_to_like_ratio: 2,
-        reply_to_like_ratio: 0.12,
-        engagement_rate_pct: 2.6,
-      },
-      repliesResult: { source: "unavailable", reason: "mock", replies: [] },
-      filteredReplies: {
-        substantive_replies: [],
-        water_reply_count: 0,
-        author_self_reply_count: 0,
-        substantive_reply_count: 0,
-      },
       apiKey: fakeKey,
       projectId: "test-gcp-project-id",
       fetchImpl: mockFetch as never,
@@ -1074,15 +985,9 @@ describe("P1-1: Production fail-closed when trusted client IP is unavailable", (
     (globalThis as { __xWorthReadDb?: unknown }).__xWorthReadDb = storage;
 
     vi.mocked(fetchTweetFromFxTwitter).mockClear();
-    vi.mocked(fetchRepliesGracefully).mockClear();
     vi.mocked(rateTweetWithVertex).mockClear();
 
     upstreamMockHandlers.fetchTweet = async (id: string) => makeFakeTweet(id);
-    upstreamMockHandlers.fetchReplies = async () => ({
-      source: "unavailable",
-      reason: "mock",
-      replies: [],
-    });
     upstreamMockHandlers.rateTweet = async () => makeFakeVertexResult();
 
     consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1091,7 +996,6 @@ describe("P1-1: Production fail-closed when trusted client IP is unavailable", (
   afterEach(async () => {
     clearInflightEntriesForTests();
     upstreamMockHandlers.fetchTweet = null;
-    upstreamMockHandlers.fetchReplies = null;
     upstreamMockHandlers.rateTweet = null;
 
     if (consoleErrSpy) {
@@ -1220,7 +1124,6 @@ describe("P1-1: Production fail-closed when trusted client IP is unavailable", (
     expect(String(anonMissJson.requestId).length).toBeGreaterThan(0);
 
     expect(fetchTweetFromFxTwitter).toHaveBeenCalledTimes(0);
-    expect(fetchRepliesGracefully).toHaveBeenCalledTimes(0);
     expect(rateTweetWithVertex).toHaveBeenCalledTimes(0);
     expect(await storage!.getGlobalUpstreamAttempts(dayKey)).toBe(0);
     expect(await storage!.getDailyUsage(buildIpQuotaKey("127.0.0.1"), dayKey)).toBe(0);
@@ -1255,7 +1158,6 @@ describe("P1-1: Production fail-closed when trusted client IP is unavailable", (
     expect(ownerJson.quota.bypassed).toBe(true);
     expect(ownerJson.quota.charged).toBe(false);
     expect(fetchTweetFromFxTwitter).toHaveBeenCalledTimes(1);
-    expect(fetchRepliesGracefully).toHaveBeenCalledTimes(1);
     expect(rateTweetWithVertex).toHaveBeenCalledTimes(1);
     expect(await storage!.getGlobalUpstreamAttempts(dayKey)).toBe(0);
 
@@ -1277,7 +1179,6 @@ describe("P1-1: Production fail-closed when trusted client IP is unavailable", (
     expect(anonHitJson.quota.charged).toBe(false);
     expect(anonHitJson.quota.remaining).toBeNull();
     expect(fetchTweetFromFxTwitter).toHaveBeenCalledTimes(1);
-    expect(fetchRepliesGracefully).toHaveBeenCalledTimes(1);
     expect(rateTweetWithVertex).toHaveBeenCalledTimes(1);
   });
 
@@ -1339,7 +1240,6 @@ describe("P1-1: Production fail-closed when trusted client IP is unavailable", (
     expect(shortXffBody.code).toBe(API_ERROR_CODES.CLIENT_IP_UNAVAILABLE);
 
     expect(fetchTweetFromFxTwitter).toHaveBeenCalledTimes(0);
-    expect(fetchRepliesGracefully).toHaveBeenCalledTimes(0);
     expect(rateTweetWithVertex).toHaveBeenCalledTimes(0);
     expect(await storage!.getGlobalUpstreamAttempts(dayKey)).toBe(0);
   });
@@ -1533,7 +1433,6 @@ describe("P1-1: Production fail-closed when trusted client IP is unavailable", (
       expect(body.requestId).toBeTruthy();
     }
     expect(fetchTweetFromFxTwitter).toHaveBeenCalledTimes(0);
-    expect(fetchRepliesGracefully).toHaveBeenCalledTimes(0);
     expect(rateTweetWithVertex).toHaveBeenCalledTimes(0);
     expect(await storage!.getGlobalUpstreamAttempts(dayKey)).toBe(0);
 
@@ -1558,7 +1457,6 @@ describe("P1-1: Production fail-closed when trusted client IP is unavailable", (
     expect(okBody.quota.charged).toBe(true);
     expect(okBody.quota.remaining).toBe(4);
     expect(fetchTweetFromFxTwitter).toHaveBeenCalledTimes(1);
-    expect(fetchRepliesGracefully).toHaveBeenCalledTimes(1);
     expect(rateTweetWithVertex).toHaveBeenCalledTimes(1);
     expect(await storage!.getDailyUsage(buildIpQuotaKey("203.0.113.9"), dayKey)).toBe(1);
     expect(await storage!.getDailyUsage(buildIpQuotaKey("1.2.3.4"), dayKey)).toBe(0);

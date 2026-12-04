@@ -1,10 +1,8 @@
 import {
-  computeLocalPreScreenHint,
   detectLongFormArticleNode,
   extractFeedArticleMeta,
   hasArticleMarkerElement,
   isElementVisibleInViewport,
-  readVisibleDomMetrics,
 } from "./dom-utils";
 import { showFloatingRatingCard } from "./overlay";
 import {
@@ -58,14 +56,6 @@ const STATIC_BAR_CSS = `
   font-size: 11.5px;
   font-weight: 800;
   cursor: pointer;
-}
-.hint-pill {
-  font-size: 11px;
-  font-weight: 700;
-  padding: 2.5px 8px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.06);
-  color: #475569;
 }
 .queued-pill {
   font-size: 11px;
@@ -289,8 +279,7 @@ function rerenderAllUnratedBars(): void {
         bars.delete(bar);
         continue;
       }
-      const localHint = bar.getAttribute("data-local-hint") || null;
-      renderBarContent(bar, tweetId, localHint, undefined, candidate);
+      renderBarContent(bar, tweetId, undefined, candidate);
     }
   }
 }
@@ -352,7 +341,6 @@ function buildFallbackCandidate(tweetId: string): FeedArticleCandidate | null {
 export function renderBarContent(
   bar: HTMLElement,
   tweetId: string,
-  localHint: string | null,
   rating?: RatingRecord,
   candidateMeta?: FeedArticleCandidate
 ): ShadowRoot {
@@ -398,13 +386,6 @@ export function renderBarContent(
     });
     wrap.appendChild(gradeBtn);
   } else {
-    if (localHint) {
-      const hintSpan = document.createElement("span");
-      hintSpan.className = "hint-pill";
-      hintSpan.textContent = localHint;
-      wrap.appendChild(hintSpan);
-    }
-
     if (currentSettings.autoCollectFromFeed || manuallyQueuedIds.has(tweetId)) {
       const queuedSpan = document.createElement("span");
       queuedSpan.className = "queued-pill";
@@ -445,13 +426,7 @@ export function renderBarContent(
           if (mountedBars.get(tweetId)?.has(bar)) {
             updateAllBarsForTweet(tweetId, cachedRatings.get(tweetId));
           } else {
-            renderBarContent(
-              bar,
-              tweetId,
-              localHint,
-              cachedRatings.get(tweetId),
-              candidate
-            );
+            renderBarContent(bar, tweetId, cachedRatings.get(tweetId), candidate);
           }
         } else {
           queueBtn.disabled = false;
@@ -518,8 +493,7 @@ function updateAllBarsForTweet(tweetId: string, rating?: RatingRecord) {
       bars.delete(bar);
       continue;
     }
-    const localHint = bar.getAttribute("data-local-hint") || null;
-    renderBarContent(bar, tweetId, localHint, rating, candidate);
+    renderBarContent(bar, tweetId, rating, candidate);
   }
 }
 
@@ -570,26 +544,6 @@ function hasConnectedBarForArticle(tweetId: string, article: Element): boolean {
   return false;
 }
 
-function deriveLocalPreScreenHint(
-  article: Element,
-  candidateMeta: FeedArticleCandidate | null
-): string | null {
-  if (candidateMeta) {
-    const { likes, bookmarks } = candidateMeta;
-    const bookmarkToLikeRatio =
-      likes && likes > 0 && bookmarks !== null
-        ? Math.round((bookmarks / likes) * 100) / 100
-        : null;
-    return computeLocalPreScreenHint({
-      likes,
-      bookmarks,
-      replies: null,
-      bookmarkToLikeRatio,
-    });
-  }
-  return computeLocalPreScreenHint(readVisibleDomMetrics(article));
-}
-
 function mountBarOnArticle(
   article: Element,
   tweetId: string,
@@ -605,11 +559,8 @@ function mountBarOnArticle(
   if (article.getAttribute(PROCESSED_ATTR) === tweetId) return;
   article.setAttribute(PROCESSED_ATTR, tweetId);
 
-  const localHint = deriveLocalPreScreenHint(article, candidateMeta);
-
   const bar = document.createElement("div");
   bar.className = BAR_CLASS;
-  if (localHint) bar.setAttribute("data-local-hint", localHint);
 
   barArticles.set(bar, article);
 
@@ -628,7 +579,7 @@ function mountBarOnArticle(
   set.add(bar);
 
   const existing = cachedRatings.get(tweetId);
-  renderBarContent(bar, tweetId, localHint, existing, candidateMeta ?? undefined);
+  renderBarContent(bar, tweetId, existing, candidateMeta ?? undefined);
   if (!existing && !currentSettings.hasByokKey) {
     scheduleBatchLookup(tweetId);
   }

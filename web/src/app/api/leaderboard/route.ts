@@ -5,6 +5,7 @@ import {
 } from "@/lib/api-error";
 import { corsJson, corsOptions, guardApiRequest } from "@/lib/cors";
 import { getStorage, type LeaderboardQuery } from "@/lib/db";
+import { toWireRecord } from "@/lib/wire";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -48,7 +49,11 @@ export async function GET(request: Request) {
   try {
     const storage = getStorage();
     const data = await storage.listLeaderboard(query);
-    return corsJson(request, data, { status: 200 });
+    return corsJson(
+      request,
+      { ...data, items: data.items.map(toWireRecord) },
+      { status: 200 }
+    );
   } catch {
     logSafeApiError({
       requestId,

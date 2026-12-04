@@ -32,8 +32,8 @@ import {
   shouldRefundReservedQuota,
 } from "../rate-service";
 import { buildIpQuotaKey, GLOBAL_ANON_QUOTA_KEY, getDayKey } from "../ratelimit";
-import type { RepliesProvider } from "../replies";
-import type { FetchedTweet, RatingRecord, RepliesFetchResult } from "../types";
+import type { FetchedTweet, RatingRecord } from "../types";
+import { LEGACY_V11_REPLY_FIELDS, SCORING_VERSION, toLegacyBreakdown } from "../../shared/scoring";
 import {
   MIN_MODEL_ATTEMPT_MS,
   MODEL_CALL_TIMEOUT_MS,
@@ -47,10 +47,9 @@ const PLATFORM_MAX_DURATION_MS = 60_000;
 const VALID_MODEL_JSON = {
   grade: "A",
   total_score: 82,
-  breakdown: { content_45: 38, replies_35: 27, metrics_20: 17 },
+  breakdown: { evidence: 33, density: 29, honesty: 20 },
   tags: ["实战复盘", "出海"],
   verdict: "一手复盘数据扎实，值得精读。",
-  reply_sentiment: "样本评论稀疏/未展开。",
   unique_value: "给出完整的渠道转化漏斗数据。",
 };
 
@@ -94,14 +93,6 @@ function modelResponse(text: string, status = 200): Response {
   } as unknown as Response;
 }
 
-const NOOP_REPLIES: RepliesProvider = {
-  name: "noop",
-  isConfigured: () => false,
-  async fetchReplies(): Promise<RepliesFetchResult> {
-    return { source: "unavailable", reason: "mock", replies: [] };
-  },
-};
-
 function makeRecord(overrides: Partial<RatingRecord> = {}): RatingRecord {
   const tweetId = overrides.tweet_id ?? "2126661354790789001";
   return {
@@ -126,19 +117,15 @@ function makeRecord(overrides: Partial<RatingRecord> = {}): RatingRecord {
       reply_to_like_ratio: 0.3,
       engagement_rate_pct: 3.4,
     },
+    scoring_version: SCORING_VERSION,
     grade: "A",
     total_score: 82,
-    breakdown: { content_45: 38, replies_35: 27, metrics_20: 17 },
+    breakdown: { content: 82, parts: { evidence: 33, density: 29, honesty: 20 } },
     penalties: [],
     penalty_total: 0,
     tags: ["实战"],
     verdict: "值得读",
-    reply_sentiment: "评论正面",
     unique_value: "有数据",
-    replies_source: "unavailable",
-    replies_notice: null,
-    water_reply_count: 0,
-    substantive_reply_count: 0,
     model: "gemini-4-hydrogen",
     usage: null,
     rated_at: "2026-12-03T10:00:00.000Z",
@@ -174,15 +161,20 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
       { total_score: -1 },
       { total_score: Number.POSITIVE_INFINITY },
       { breakdown: {} },
-      { breakdown: { content_45: 38, replies_35: 27 } },
-      { breakdown: { content_45: 38, replies_35: 27, metrics_20: 21 } },
+      { breakdown: { evidence: 33, density: 29 } },
+      { breakdown: { evidence: 41, density: 29, honesty: 12 } },
+      { breakdown: { evidence: 33, density: 29, honesty: 26 } },
+      { breakdown: { evidence: 33, density: 29, honesty: -1 } },
+      { breakdown: { evidence: "33", density: 29, honesty: 20 } },
+      { breakdown: { content: 82 } },
+      { breakdown: { ...VALID_MODEL_JSON.breakdown, metrics: 10 } },
+      { breakdown: { content_45: 38, replies_35: 27, metrics_20: 17 } },
       { tags: [] },
       { tags: "实战" },
       { tags: ["ok", ""] },
       { tags: ["ok", 3] },
       { verdict: "" },
       { verdict: "   " },
-      { reply_sentiment: 1 },
       { unique_value: null },
     ];
     for (const variant of invalidVariants) {
@@ -209,7 +201,7 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
         makeRecord({
           grade: "C",
           total_score: 0,
-          breakdown: { content_45: 0, replies_35: 0, metrics_20: 0 },
+          breakdown: { content: 0, parts: null },
         })
       )
     ).toBe(false);
@@ -250,7 +242,7 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
         JSON.stringify({
           grade: "C",
           total_score: 0,
-          breakdown: { content_45: 0, replies_35: 0, metrics_20: 0 },
+          breakdown: { evidence: 0, density: 0, honesty: 0 },
         }),
       ],
       ["non-JSON text", "抱歉，我无法评分"],
@@ -273,7 +265,6 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
           probeLimit: 15,
           now,
           storage,
-          repliesProvider: NOOP_REPLIES,
           deps: {
             fetchTweet: async () => makeTweet(tweetId),
             rateTweet: (args) =>
@@ -314,7 +305,6 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
         probeLimit: 15,
         now,
         storage,
-        repliesProvider: NOOP_REPLIES,
         deps: {
           fetchTweet: async () => makeTweet(tweetId),
           rateTweet: async () => ({
@@ -325,10 +315,9 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
               raw_total: 0,
               penalty_total: 0,
               penalties: [],
-              breakdown: { content_45: 0, replies_35: 0, metrics_20: 0 },
+              breakdown: { content: 0, parts: { evidence: 0, density: 0, honesty: 0 } },
               tags: ["X 长文"],
               verdict: "已完成综合评级，请结合分项分决定是否精读。",
-              reply_sentiment: "样本评论稀疏/未展开，按中性保守分处理。",
               unique_value: "建议先扫目录与关键数据段落再决定是否通读。",
             },
           }),
@@ -432,7 +421,7 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
           tweet_id: "2126661354790789202",
           grade: "S",
           total_score: 90,
-          breakdown: { content_45: 44, replies_35: 28, metrics_20: 18 },
+          breakdown: { content: 90, parts: { evidence: 36, density: 32, honesty: 22 } },
           expires_at: "2026-12-03T11:59:59.000Z", // expired
         })
       );
@@ -441,7 +430,7 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
           tweet_id: "2126661354790789203",
           grade: "C",
           total_score: 0,
-          breakdown: { content_45: 0, replies_35: 0, metrics_20: 0 },
+          breakdown: { content: 0, parts: null },
           verdict: "已完成综合评级，请结合分项分决定是否精读。",
         })
       );
@@ -643,17 +632,13 @@ describe("BLOCK-3: Neon Postgres connection / query / refund are bounded", () =>
       metrics_json: JSON.stringify(r.metrics),
       grade: r.grade,
       total_score: r.total_score,
-      content_45: r.breakdown.content_45,
-      replies_35: r.breakdown.replies_35,
-      metrics_20: r.breakdown.metrics_20,
+      ...toLegacyBreakdown(r.breakdown),
+      ...LEGACY_V11_REPLY_FIELDS,
+      scoring_version: r.scoring_version,
+      content_parts_json: r.breakdown.parts ? JSON.stringify(r.breakdown.parts) : null,
       tags_json: JSON.stringify(r.tags),
       verdict: r.verdict,
-      reply_sentiment: r.reply_sentiment,
       unique_value: r.unique_value,
-      replies_source: r.replies_source,
-      replies_notice: r.replies_notice,
-      water_reply_count: r.water_reply_count,
-      substantive_reply_count: r.substantive_reply_count,
       model: r.model,
       usage_json: null,
       rated_at: r.rated_at,
@@ -681,12 +666,13 @@ describe("BLOCK-3: Neon Postgres connection / query / refund are bounded", () =>
     expect(boardQuery?.sql).toMatch(/WHERE\s+expires_at\s*>\s*\$1/);
     expect(boardQuery?.params).toEqual([nowIso]);
     expect(board.items.map((r) => r.tweet_id)).toEqual(["2126661354790789301"]);
+    expect(board.items[0]).toMatchObject({ total_score: 82, breakdown: { content: 82, parts: { evidence: 33, density: 29, honesty: 20 } } });
     expect(board.stats.total_rated).toBe(1);
   });
 });
 
 // ---------------------------------------------------------------------------
-// BLOCK 3: one absolute deadline across FxTwitter, Replies, model, DB, refund
+// BLOCK 3: one absolute deadline across FxTwitter, model, DB, refund
 // ---------------------------------------------------------------------------
 
 describe("BLOCK-3: absolute pipeline deadline across every stage", () => {
@@ -720,20 +706,10 @@ describe("BLOCK-3: absolute pipeline deadline across every stage", () => {
     storage = new SqliteStorage(":memory:");
     let fakeNow = 5_000_000;
     const seen: Record<string, number | undefined> = {};
-    const replies: RepliesProvider = {
-      name: "spy",
-      isConfigured: () => true,
-      async fetchReplies(_id, _limit, options) {
-        seen.repliesTimeout = options?.timeoutMs;
-        fakeNow += 4_000;
-        return { source: "unavailable", reason: "mock", replies: [] };
-      },
-    };
     const tweetId = "2126661354790789401";
     await rateOrGetCachedTweet({
       ...baseParams(tweetId, "203.0.113.220"),
       storage,
-      repliesProvider: replies,
       clock: () => fakeNow,
       deps: {
         fetchTweet: async (_id, options) => {
@@ -751,27 +727,19 @@ describe("BLOCK-3: absolute pipeline deadline across every stage", () => {
 
     const upstreamDeadline = 5_000_000 + RATE_PIPELINE_BUDGET_MS - DB_FINALIZE_RESERVE_MS;
     expect(seen.fxTimeout).toBe(18_000);
-    // Replies: min(10s, upstreamDeadline - (start + 30s)) = 10s
-    expect(seen.repliesTimeout).toBe(10_000);
     expect(seen.modelDeadline).toBe(upstreamDeadline);
-    // Model: upstream deadline minus the 34s already spent = 10s (< 38s cap)
-    expect(seen.modelBudget).toBe(upstreamDeadline - (5_000_000 + 34_000));
+    // Model: upstream deadline minus the 30s already spent = 14s (< 38s cap)
+    expect(seen.modelBudget).toBe(upstreamDeadline - (5_000_000 + 30_000));
     expect(seen.modelBudget).toBeLessThan(MODEL_CALL_TIMEOUT_MS);
   });
 
-  it("skips Replies and fails the model step cleanly (refundable 503) when FxTwitter used up the budget", async () => {
+  it("fails the model step cleanly (refundable 503) when FxTwitter used up the budget", async () => {
     storage = new SqliteStorage(":memory:");
     let fakeNow = 7_000_000;
-    const repliesSpy = vi.fn();
     const rateSpy = vi.fn();
     const err = await rateOrGetCachedTweet({
       ...baseParams("2126661354790789402", "203.0.113.221"),
       storage,
-      repliesProvider: {
-        name: "spy",
-        isConfigured: () => true,
-        fetchReplies: repliesSpy,
-      },
       clock: () => fakeNow,
       deps: {
         fetchTweet: async () => {
@@ -789,7 +757,6 @@ describe("BLOCK-3: absolute pipeline deadline across every stage", () => {
       },
     }).catch((e: unknown) => e);
 
-    expect(repliesSpy).not.toHaveBeenCalled();
     expect(err).toBeInstanceOf(VertexUnavailableError);
     expect((err as VertexUnavailableError).statusCode).toBe(503);
     expect(await storage.getDailyUsage(buildIpQuotaKey("203.0.113.221"), dayKey)).toBe(0);
@@ -800,7 +767,6 @@ describe("BLOCK-3: absolute pipeline deadline across every stage", () => {
     name: string;
     setup: (s: SqliteStorage) => {
       fetchTweet?: () => Promise<FetchedTweet>;
-      replies?: RepliesProvider;
       rateTweet?: () => Promise<VertexRatingResult>;
     };
     expectError: new (...args: never[]) => Error;
@@ -856,13 +822,6 @@ describe("BLOCK-3: absolute pipeline deadline across every stage", () => {
       const pending = rateOrGetCachedTweet({
         ...baseParams(tweetId, ip),
         storage,
-        repliesProvider:
-          overrides.replies ??
-          ({
-            name: "hang",
-            isConfigured: () => true,
-            fetchReplies: () => never<RepliesFetchResult>(),
-          } satisfies RepliesProvider),
         deps: {
           fetchTweet: overrides.fetchTweet ?? (async () => makeTweet(tweetId)),
           rateTweet: overrides.rateTweet ?? (async () => makeVertexResult()),
@@ -894,38 +853,6 @@ describe("BLOCK-3: absolute pipeline deadline across every stage", () => {
     });
   }
 
-  it("Replies hang degrades to 'unavailable' after its bound and the rating still completes in budget", async () => {
-    vi.useFakeTimers({ now: 20_000_000, toFake: ["setTimeout", "clearTimeout", "Date"] });
-    storage = new SqliteStorage(":memory:");
-    const tweetId = "2126661354790789460";
-    const seenSources: string[] = [];
-    const startedAt = Date.now();
-    let endedAt = 0;
-    const pending = rateOrGetCachedTweet({
-      ...baseParams(tweetId, "203.0.113.231"),
-      storage,
-      repliesProvider: {
-        name: "hang",
-        isConfigured: () => true,
-        fetchReplies: () => never<RepliesFetchResult>(),
-      },
-      deps: {
-        fetchTweet: async () => makeTweet(tweetId),
-        rateTweet: async (args) => {
-          seenSources.push(args.repliesResult.source);
-          return makeVertexResult();
-        },
-      },
-    }).then((r) => {
-      endedAt = Date.now();
-      return r;
-    });
-    await vi.advanceTimersByTimeAsync(PLATFORM_MAX_DURATION_MS);
-    const result = await pending;
-    expect(result.rating.grade).toBe("A");
-    expect(seenSources).toEqual(["unavailable"]);
-    expect(endedAt - startedAt).toBeLessThanOrEqual(10_000 + DB_WRITE_TIMEOUT_MS);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -960,25 +887,6 @@ describe("BLOCK-3: vertex retry loop is capped by the absolute deadline", () => 
     const run = () =>
       rateTweetWithVertex({
         tweet: makeTweet("2126661354790789501"),
-        metrics: {
-          likes: 1,
-          bookmarks: 1,
-          replies: 0,
-          retweets: 0,
-          views: 10,
-          char_len: 500,
-          estimated_read_mins: 1,
-          bookmark_to_like_ratio: 1,
-          reply_to_like_ratio: 0,
-          engagement_rate_pct: 20,
-        },
-        repliesResult: { source: "unavailable", reason: "mock", replies: [] },
-        filteredReplies: {
-          substantive_replies: [],
-          water_reply_count: 0,
-          author_self_reply_count: 0,
-          substantive_reply_count: 0,
-        },
         geminiApiKey: "test-retry-key",
         fetchImpl: fetchImpl as never,
         timeoutBudgetMs: deadlineOffsetMs,

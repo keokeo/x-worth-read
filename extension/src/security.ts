@@ -10,13 +10,12 @@ import {
   type QueueItemKind,
   type QueueItemStatus,
   type QueueStoreState,
-  type RatingBreakdown,
   type RatingGrade,
   type RatingRecord,
   type RuntimeRequest,
   type SettingsUpdatedBroadcast,
 } from "./types";
-import { computeScore, normalizePenalties } from "../../web/src/shared/scoring";
+import { resolveRecordScore, SCORING_VERSION } from "../../web/src/shared/scoring";
 
 const TWEET_ID_REGEX = /^\d{15,22}$/;
 const GEMINI_MODEL_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -29,10 +28,6 @@ const VALID_GRADES = new Set<RatingGrade>(["S", "A", "B", "C"]);
 const VALID_QUEUE_KINDS = new Set<QueueItemKind>(["article"]);
 const VALID_QUEUE_STATUSES = new Set<QueueItemStatus>(["pending", "rated"]);
 const VALID_CLEAR_MODES = new Set<ClearQueueMode>(["rated", "all"]);
-const VALID_REPLIES_SOURCES = new Set<"twitterapi.io" | "unavailable">([
-  "twitterapi.io",
-  "unavailable",
-]);
 const VALID_HOSTNAME_REGEX =
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|(?:\d{1,3}\.){3}\d{1,3})$/i;
 const VALID_HANDLE_REGEX = /^[A-Za-z0-9_]{1,40}$/;
@@ -216,7 +211,6 @@ export function sanitizeByokSecrets(raw: unknown): ByokSecrets {
   return {
     geminiApiKey: sanitizeSecretString(src.geminiApiKey),
     geminiModel: resolveGeminiModel(src.geminiModel),
-    twitterApiIoKey: sanitizeSecretString(src.twitterApiIoKey),
   };
 }
 
@@ -523,22 +517,6 @@ function validateMetrics(raw: unknown): Layer1Metrics | null {
   };
 }
 
-function validateBreakdown(raw: unknown): RatingBreakdown | null {
-  if (!isPlainObject(raw)) return null;
-  if (
-    !isFiniteInRange(raw.content_45, 0, 45) ||
-    !isFiniteInRange(raw.replies_35, 0, 35) ||
-    !isFiniteInRange(raw.metrics_20, 0, 20)
-  ) {
-    return null;
-  }
-  return {
-    content_45: raw.content_45,
-    replies_35: raw.replies_35,
-    metrics_20: raw.metrics_20,
-  };
-}
-
 /**
  * Runtime schema validation for a backend RatingRecord.
  * Returns a cleanly cloned object on success, or null if any field violates schema.
@@ -584,8 +562,16 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     return null;
   }
 
-  const breakdown = validateBreakdown(raw.breakdown);
-  if (!breakdown) return null;
+  // One scoring entry point shared with the backend (shared/scoring
+  // resolveRecordScore): current-scale records (scoring_version 2, from the
+  // v1.2 backend, BYOK or this validator's own output) must match the new
+  // formula exactly; legacy v1 records (pre-v1.2 backend still live, or old
+  // local caches) must match the old formula when they carry penalties, then
+  // are deterministically converted (content = round(c45 × 100 / 45), replies
+  // and engagement dropped). Any mismatch / unknown version rejects the record outright. The
+  // output is always current-scale, so re-validating it is idempotent.
+  const score = resolveRecordScore(raw);
+  if (!score) return null;
 
   if (!Array.isArray(raw.tags) || raw.tags.length > 12) {
     return null;
@@ -596,28 +582,7 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     tags.push(t.trim());
   }
 
-  if (
-    !isBoundedString(raw.verdict, 500, false) ||
-    !isBoundedString(raw.reply_sentiment, 500, false) ||
-    !isBoundedString(raw.unique_value, 500, false)
-  ) {
-    return null;
-  }
-
-  if (
-    typeof raw.replies_source !== "string" ||
-    !VALID_REPLIES_SOURCES.has(raw.replies_source as "twitterapi.io" | "unavailable")
-  ) {
-    return null;
-  }
-  if (raw.replies_notice !== null && !isBoundedString(raw.replies_notice, 300, true)) {
-    return null;
-  }
-
-  if (
-    !isFiniteInRange(raw.water_reply_count, 0, 1e6) ||
-    !isFiniteInRange(raw.substantive_reply_count, 0, 1e6)
-  ) {
+  if (!isBoundedString(raw.verdict, 500, false) || !isBoundedString(raw.unique_value, 500, false)) {
     return null;
   }
 
@@ -627,30 +592,6 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     !isBoundedString(raw.expires_at, 80, false)
   ) {
     return null;
-  }
-
-  // v1.1 records (either key present): penalties are re-clamped with the shared
-  // rules and total/grade/penalty_total must equal computeScore's derivation —
-  // a mismatch (forged score, or sanitizing changed/dropped points) rejects the
-  // record outright rather than silently rewriting it. Text-only sanitizing
-  // (label/reason truncation) keeps the score, so it passes. Legacy v1.0
-  // records (neither key) keep their historical total/grade and the output
-  // carries neither key either, so re-validating after a message hop or a queue
-  // write-back stays on this legacy path (idempotent). Readers use `?? []` / `?? 0`.
-  let penaltyFields: Pick<RatingRecord, "penalties" | "penalty_total"> = {};
-  let scoredBreakdown = breakdown;
-  if (Object.hasOwn(raw, "penalties") || Object.hasOwn(raw, "penalty_total")) {
-    const penalties = normalizePenalties(raw.penalties);
-    const score = computeScore(breakdown, penalties);
-    if (
-      raw.total_score !== score.total_score ||
-      raw.grade !== score.grade ||
-      (Object.hasOwn(raw, "penalty_total") && raw.penalty_total !== score.penalty_total)
-    ) {
-      return null;
-    }
-    penaltyFields = { penalties, penalty_total: score.penalty_total };
-    scoredBreakdown = score.breakdown;
   }
 
   return {
@@ -664,18 +605,15 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     char_len: raw.char_len,
     estimated_read_mins: raw.estimated_read_mins,
     metrics,
-    grade: raw.grade as RatingGrade,
-    total_score: raw.total_score,
-    breakdown: scoredBreakdown,
-    ...penaltyFields,
+    scoring_version: SCORING_VERSION,
+    grade: score.grade,
+    total_score: score.total_score,
+    breakdown: score.breakdown,
+    penalties: score.penalties,
+    penalty_total: score.penalty_total,
     tags,
     verdict: raw.verdict,
-    reply_sentiment: raw.reply_sentiment,
     unique_value: raw.unique_value,
-    replies_source: raw.replies_source as "twitterapi.io" | "unavailable",
-    replies_notice: raw.replies_notice,
-    water_reply_count: raw.water_reply_count,
-    substantive_reply_count: raw.substantive_reply_count,
     model: raw.model,
     rated_at: raw.rated_at,
     expires_at: raw.expires_at,
@@ -761,12 +699,7 @@ const GET_QUEUE_KEYS = new Set(["type"]);
 const DISMISS_QUEUE_ITEM_KEYS = new Set(["type", "tweetId"]);
 const REMOVE_QUEUE_ITEM_KEYS = new Set(["type", "tweetId"]);
 const CLEAR_QUEUE_KEYS = new Set(["type", "mode"]);
-const SAVE_BYOK_SECRETS_KEYS = new Set([
-  "type",
-  "geminiApiKey",
-  "geminiModel",
-  "twitterApiIoKey",
-]);
+const SAVE_BYOK_SECRETS_KEYS = new Set(["type", "geminiApiKey", "geminiModel"]);
 const CLEAR_BYOK_SECRETS_KEYS = new Set(["type"]);
 /** Hard cap on a raw secret field before any processing (oversized => reject). */
 const MAX_RAW_BYOK_SECRET_INPUT = 4096;
@@ -931,12 +864,11 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
   if (raw.type === "SAVE_BYOK_SECRETS") {
     if (!hasOnlyAllowedKeys(raw, SAVE_BYOK_SECRETS_KEYS)) return null;
     const geminiApiKey = cleanByokSecretInput(raw.geminiApiKey);
-    const twitterApiIoKey = cleanByokSecretInput(raw.twitterApiIoKey);
-    if (geminiApiKey === null || twitterApiIoKey === null) return null;
+    if (geminiApiKey === null) return null;
     if (typeof raw.geminiModel !== "string" || raw.geminiModel.length > 256) return null;
     const geminiModel = sanitizeGeminiModel(raw.geminiModel);
     if (!geminiModel) return null;
-    return { type: "SAVE_BYOK_SECRETS", geminiApiKey, geminiModel, twitterApiIoKey };
+    return { type: "SAVE_BYOK_SECRETS", geminiApiKey, geminiModel };
   }
 
   if (raw.type === "CLEAR_BYOK_SECRETS") {

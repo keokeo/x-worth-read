@@ -6,22 +6,15 @@ import {
 import {
   ModelOutputInvalidError,
   normalizeAndClampModelRating,
-  truncateContentForModel,
   type NormalizedModelRating,
 } from "./layer1";
-import { buildScoringSystemPrompt } from "../shared/scoring";
-import type {
-  FetchedTweet,
-  FilteredRepliesResult,
-  Layer1Metrics,
-  ModelUsage,
-  RepliesFetchResult,
-} from "./types";
+import { buildModelUserPayload, buildScoringSystemPrompt } from "../shared/scoring";
+import type { FetchedTweet, ModelUsage } from "./types";
 
 /**
  * Upper bound for the whole model step (first attempt + any retries) under
  * Vercel maxDuration = 60s on /api/rate. rate-service additionally caps it by the
- * time left in the request budget (FxTwitter <=18s + Replies <=10s already spent),
+ * time left in the request budget (FxTwitter <=18s already spent),
  * so slow upstreams fail cleanly with HTTP 503 & quota refund instead of a Vercel 504.
  */
 export const MODEL_CALL_TIMEOUT_MS = 38_000;
@@ -186,9 +179,6 @@ function resolveModelEndpointConfig(params: {
 
 export async function rateTweetWithVertex(params: {
   tweet: FetchedTweet;
-  metrics: Layer1Metrics;
-  repliesResult: RepliesFetchResult;
-  filteredReplies: FilteredRepliesResult;
   apiKey?: string;
   geminiApiKey?: string;
   projectId?: string;
@@ -238,43 +228,11 @@ export async function rateTweetWithVertex(params: {
     );
   }
 
-  const { text: truncatedContent, truncated } = truncateContentForModel(
-    params.tweet.content
-  );
-
-  const userPayload = {
-    tweet_id: params.tweet.tweet_id,
-    author: params.tweet.author_handle,
-    author_name: params.tweet.author_name,
-    is_article: params.tweet.is_article,
+  // Content only: no engagement metrics, no author (cold-start fairness).
+  const userPayload = buildModelUserPayload({
     title: params.tweet.title,
-    content_truncated: truncated,
-    full_char_len: params.metrics.char_len,
-    estimated_read_mins: params.metrics.estimated_read_mins,
-    metrics: {
-      likes: params.metrics.likes,
-      bookmarks: params.metrics.bookmarks,
-      replies: params.metrics.replies,
-      retweets: params.metrics.retweets,
-      views: params.metrics.views,
-      bookmark_to_like_ratio: params.metrics.bookmark_to_like_ratio,
-      reply_to_like_ratio: params.metrics.reply_to_like_ratio,
-      engagement_rate_pct: params.metrics.engagement_rate_pct,
-    },
-    replies_source: params.repliesResult.source,
-    replies_notice: params.repliesResult.reason ?? null,
-    water_reply_count: params.filteredReplies.water_reply_count,
-    author_self_reply_count: params.filteredReplies.author_self_reply_count,
-    substantive_reply_count: params.filteredReplies.substantive_reply_count,
-    top_replies_sample: params.filteredReplies.substantive_replies
-      .slice(0, 15)
-      .map((r) => ({
-        author: r.author_handle,
-        likes: r.likes,
-        text: r.text.slice(0, 280),
-      })),
-    content: truncatedContent,
-  };
+    content: params.tweet.content,
+  });
 
   const generationConfig: Record<string, unknown> = {
     temperature: 0.2,
@@ -370,9 +328,7 @@ export async function rateTweetWithVertex(params: {
       }
 
       // Throws ModelOutputInvalidError (502, refundable) on `{}` / missing fields.
-      const normalized = normalizeAndClampModelRating(parsed, {
-        repliesUnavailable: params.repliesResult.source === "unavailable",
-      });
+      const normalized = normalizeAndClampModelRating(parsed);
 
       const usageMeta = payload.usageMetadata ?? {};
       const promptTokens = usageMeta.promptTokenCount ?? 0;

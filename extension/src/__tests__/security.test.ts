@@ -46,23 +46,15 @@ function makeValidRating(overrides: Partial<RatingRecord> = {}): RatingRecord {
       reply_to_like_ratio: 0.12,
       engagement_rate_pct: 2.75,
     },
+    scoring_version: 2,
     grade: "S",
     total_score: 88,
-    breakdown: {
-      content_45: 42,
-      replies_35: 27,
-      metrics_20: 19,
-    },
+    breakdown: { content: 88, parts: { evidence: 35, density: 31, honesty: 22 } },
     penalties: [],
     penalty_total: 0,
     tags: ["硬核实测", "可复现"],
     verdict: "一手硬核实测，非常值得精读。",
-    reply_sentiment: "样本评论稀疏/未展开。",
     unique_value: "含完整命令与成本测算。",
-    replies_source: "unavailable",
-    replies_notice: "未配置评论数据源",
-    water_reply_count: 0,
-    substantive_reply_count: 0,
     model: "gemini-4-hydrogen",
     rated_at: "2026-12-03T00:00:00.000Z",
     expires_at: "2026-12-04T00:00:00.000Z",
@@ -192,7 +184,7 @@ describe("P2-2: Runtime schema validation for backend responses", () => {
     expect(
       validateRatingRecord({
         ...base,
-        breakdown: { content_45: 99, replies_35: 20, metrics_20: 10 },
+        breakdown: { content: 101, parts: null },
       })
     ).toBeNull();
     expect(validateRatingRecord({ ...base, tweet_id: "not-a-tweet" })).toBeNull();
@@ -594,7 +586,6 @@ describe("P2-2: overlay.ts & content.ts closed Shadow DOM, isTrusted clicks, and
       author_handle: `evil${xssPayload1}`,
       title: `Title ${xssPayload1} ${xssPayload2}`,
       verdict: `Verdict ${xssPayload1}`,
-      reply_sentiment: `Reply ${xssPayload2}`,
       unique_value: `Value ${xssPayload1}`,
       tags: [xssPayload1, xssPayload2],
     });
@@ -672,8 +663,7 @@ describe("P2-2: overlay.ts & content.ts closed Shadow DOM, isTrusted clicks, and
 
     const shadow = renderBarContent(
       bar as unknown as HTMLElement,
-      tweetId,
-      "高藏赞比"
+      tweetId
     ) as unknown as InstanceType<typeof FakeNode>;
 
     expect(bar.shadowMode).toBe("closed");
@@ -683,8 +673,7 @@ describe("P2-2: overlay.ts & content.ts closed Shadow DOM, isTrusted clicks, and
     // Re-rendering the same bar reuses the WeakMap closed shadow root (never calls attachShadow again)
     const shadow2 = renderBarContent(
       bar as unknown as HTMLElement,
-      tweetId,
-      "高藏赞比"
+      tweetId
     ) as unknown as InstanceType<typeof FakeNode>;
     expect(shadow2).toBe(shadow);
     expect(bar.attachShadowCount).toBe(1);
@@ -729,8 +718,9 @@ describe("P2-4: Chrome MV3 manifest least privilege", () => {
       "http://127.0.0.1:3000/*",
       "https://api.fxtwitter.com/*",
       "https://generativelanguage.googleapis.com/*",
-      "https://api.twitterapi.io/*",
     ]);
+    // v1.2: the replies source is gone — no twitterapi.io permission at all.
+    expect(raw).not.toContain("twitterapi");
     expect(typeof manifest.key).toBe("string");
     expect((manifest.key as string).length).toBeGreaterThan(100);
   });
@@ -746,26 +736,26 @@ describe("BYOK key-change messages: strict payload whitelist and trusted-sender 
         type: "SAVE_BYOK_SECRETS",
         geminiApiKey: "  key\u0000-1\n ",
         geminiModel: "",
-        twitterApiIoKey: "",
       })
     ).toEqual({
       type: "SAVE_BYOK_SECRETS",
       geminiApiKey: "key-1",
       geminiModel: "gemini-2.5-flash",
-      twitterApiIoKey: "",
     });
     expect(validateRuntimeRequest({ type: "CLEAR_BYOK_SECRETS" })).toEqual({ type: "CLEAR_BYOK_SECRETS" });
 
-    const base = { type: "SAVE_BYOK_SECRETS", geminiApiKey: "k", geminiModel: "gemini-2.5-flash", twitterApiIoKey: "" };
+    const base = { type: "SAVE_BYOK_SECRETS", geminiApiKey: "k", geminiModel: "gemini-2.5-flash" };
     for (const bad of [
       { ...base, extra: true },
       { ...base, geminiApiKey: 42 },
-      { ...base, twitterApiIoKey: null },
+      // v1.2: the removed TwitterAPI.io field is no longer accepted at all.
+      { ...base, twitterApiIoKey: "" },
+      { ...base, twitterApiIoKey: "legacy-key" },
       { ...base, geminiModel: "../../etc/passwd" },
       { ...base, geminiModel: 7 },
       { ...base, geminiApiKey: "a".repeat(MAX_BYOK_SECRET_LENGTH + 1) },
       { ...base, geminiApiKey: "a".repeat(5000) },
-      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "k", geminiModel: "gemini-2.5-flash" },
+      { type: "SAVE_BYOK_SECRETS", geminiApiKey: "k" },
       { type: "CLEAR_BYOK_SECRETS", geminiApiKey: "k" },
       { type: "BYOK_MODE_PREPARE" },
       { type: "BYOK_SETTINGS_CHANGED", transitionId: "abc" },

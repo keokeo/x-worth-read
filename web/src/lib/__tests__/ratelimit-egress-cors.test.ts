@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAllowedOrigin, isLoopbackOrigin } from "../cors";
 import { SqliteStorage } from "../db";
 import {
@@ -11,9 +11,11 @@ import {
   reserveAnonymousQuota,
 } from "../ratelimit";
 import {
-  fetchRepliesGracefully,
-  TwitterApiIoRepliesProvider,
-} from "../replies";
+  ALLOWED_UPSTREAM_HOSTS,
+  isAllowedUpstreamUrl,
+  proxyFetch,
+  UpstreamHostNotAllowedError,
+} from "../http";
 
 describe("Daily 5-article rate limit, IP normalization, and owner bypass", () => {
   let storage: SqliteStorage | null = null;
@@ -390,15 +392,35 @@ describe("Daily 5-article rate limit, IP normalization, and owner bypass", () =>
   });
 });
 
-describe("RepliesProvider graceful degradation", () => {
-  it("degrades gracefully without throwing when TWITTERAPI_IO_KEY is missing", async () => {
-    const provider = new TwitterApiIoRepliesProvider("");
-    expect(provider.isConfigured()).toBe(false);
+describe("Outbound allowlist (v1.2: twitterapi.io removed)", () => {
+  it("only FxTwitter and the Gemini endpoints are reachable, over https", () => {
+    expect([...ALLOWED_UPSTREAM_HOSTS].sort()).toEqual([
+      "aiplatform.googleapis.com",
+      "api.fxtwitter.com",
+      "generativelanguage.googleapis.com",
+    ]);
+    expect(isAllowedUpstreamUrl("https://api.fxtwitter.com/i/status/2126661354790785099")).toBe(true);
+    for (const url of [
+      "https://api.twitterapi.io/twitter/tweet/replies?tweetId=1",
+      "http://api.fxtwitter.com/i/status/1",
+      "https://api.fxtwitter.com:8443/i/status/1",
+      "https://user:pass@api.fxtwitter.com/i/status/1",
+      "https://api.fxtwitter.com.evil.example/i/status/1",
+      "https://169.254.169.254/latest/meta-data",
+      "not a url",
+    ]) {
+      expect(isAllowedUpstreamUrl(url), url).toBe(false);
+    }
+  });
 
-    const res = await fetchRepliesGracefully("2126661354790785099", provider);
-    expect(res.source).toBe("unavailable");
-    expect(res.replies).toEqual([]);
-    expect(res.reason).toContain("TWITTERAPI_IO_KEY");
+  it("proxyFetch refuses a non-allowlisted host before any network I/O", async () => {
+    const fetchImpl = vi.fn();
+    await expect(
+      proxyFetch("https://api.twitterapi.io/twitter/tweet/replies?tweetId=1", {
+        fetchImpl: fetchImpl as never,
+      })
+    ).rejects.toBeInstanceOf(UpstreamHostNotAllowedError);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 

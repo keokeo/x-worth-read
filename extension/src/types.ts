@@ -3,6 +3,7 @@ import type {
   RatingBreakdown,
   RatingGrade,
   RatingPenalty,
+  ScoringVersion,
 } from "../../web/src/shared/scoring";
 
 export type {
@@ -24,25 +25,21 @@ export interface RatingRecord {
   char_len: number;
   estimated_read_mins: number;
   metrics: Layer1Metrics;
+  /**
+   * 评分口径。validateRatingRecord 把旧后端 / 旧缓存的 v1 记录确定性换算到当前口径，
+   * 输出恒为当前口径，因此经任意次消息传递 / 队列写回后再次校验仍幂等通过。
+   */
+  scoring_version: ScoringVersion;
   grade: RatingGrade;
   total_score: number;
   breakdown: RatingBreakdown;
-  /**
-   * v1.1 毒点扣分项（validateRatingRecord 重新钳位并与总分/等级严格对账）。
-   * v1.0 旧记录不含此键（也不补写），读取方一律按 `penalties ?? []` 处理，
-   * 保证旧记录经任意次消息传递 / 队列写回后再次校验仍幂等通过。
-   */
-  penalties?: RatingPenalty[];
-  /** 由 penalties 在本地派生；v1.0 旧记录不含此键，读取方按 `penalty_total ?? 0`。 */
-  penalty_total?: number;
+  /** 毒点扣分项（重新钳位并与总分/等级严格对账；v1.0 旧记录换算为 `[]`）。 */
+  penalties: RatingPenalty[];
+  /** 由 penalties 在本地派生。 */
+  penalty_total: number;
   tags: string[];
   verdict: string;
-  reply_sentiment: string;
   unique_value: string;
-  replies_source: "twitterapi.io" | "unavailable";
-  replies_notice: string | null;
-  water_reply_count: number;
-  substantive_reply_count: number;
   model: string;
   rated_at: string;
   expires_at: string;
@@ -62,7 +59,6 @@ export interface ContentExtensionSettings extends ExtensionSettings {
 export interface ByokSecrets {
   geminiApiKey: string;
   geminiModel: string;
-  twitterApiIoKey: string;
 }
 
 export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
@@ -74,11 +70,10 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   autoCollectFromFeed: true,
 };
 
+/** Public counts visible on a feed card: shown in the popup queue only, never scored. */
 export interface VisibleDomMetrics {
   likes: number | null;
   bookmarks: number | null;
-  replies: number | null;
-  bookmarkToLikeRatio: number | null;
 }
 
 export type QueueItemKind = "article";
@@ -139,12 +134,7 @@ export type RuntimeRequest =
    * validates, persists an in-flight transition record and writes the BYOK key
    * to chrome.storage.local inside one serialized critical section.
    */
-  | {
-      type: "SAVE_BYOK_SECRETS";
-      geminiApiKey: string;
-      geminiModel: string;
-      twitterApiIoKey: string;
-    }
+  | { type: "SAVE_BYOK_SECRETS"; geminiApiKey: string; geminiModel: string }
   /** Popup -> background ONLY: remove the BYOK key inside the same critical section. */
   | { type: "CLEAR_BYOK_SECRETS" };
 
