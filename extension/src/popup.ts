@@ -18,6 +18,11 @@ import {
   type RuntimeRequest,
   type RuntimeResponse,
 } from "./types";
+import {
+  ACTION_LABELS,
+  GRADE_COLORS,
+  formatPenaltySummary,
+} from "../../web/src/shared/scoring";
 
 const SETTINGS_KEY = "x_worthread_settings";
 const QUEUE_STORAGE_KEY = "x_worthread_queue";
@@ -25,12 +30,13 @@ export const EMPTY_QUEUE_TEXT =
   "去刷 X 信息流吧，看到的 X 长文（X Article）会自动收到这里";
 export const BATCH_DELAY_MS = 600;
 
-const GRADE_STYLE: Record<RatingGrade, { bg: string; label: string }> = {
-  S: { bg: "#059669", label: "S 必读" },
-  A: { bg: "#2563EB", label: "A 值得读" },
-  B: { bg: "#D97706", label: "B 扫一眼" },
-  C: { bg: "#DC2626", label: "C 偏水" },
-};
+/** Grade colors + 4-level action copy, from the single shared source. */
+const GRADE_STYLE: Record<RatingGrade, { bg: string; action: string }> = Object.fromEntries(
+  (["S", "A", "B", "C"] as const).map((g) => [
+    g,
+    { bg: GRADE_COLORS[g].accent, action: ACTION_LABELS[g] },
+  ])
+) as Record<RatingGrade, { bg: string; action: string }>;
 
 type BannerTone = "info" | "success" | "warn" | "error";
 
@@ -273,7 +279,7 @@ export function renderQueueItemsDom(
       const gradeBadge = createEl(
         "span",
         "grade-badge",
-        `${style.label} · ${item.rating.total_score}`
+        `${item.rating.grade} ${item.rating.total_score} · ${style.action}`
       );
       gradeBadge.style.background = style.bg;
       top.appendChild(gradeBadge);
@@ -294,6 +300,10 @@ export function renderQueueItemsDom(
       const gradeColor = (GRADE_STYLE[item.rating.grade] ?? GRADE_STYLE.B).bg;
       verdictEl.style.borderLeftColor = gradeColor;
       card.appendChild(verdictEl);
+      const penaltySummary = formatPenaltySummary(item.rating.penalties);
+      if (penaltySummary) {
+        card.appendChild(createEl("div", "q-penalty", `⚠ ${penaltySummary}`));
+      }
     } else {
       const metricsLine = formatMetricsLine(item);
       if (metricsLine) {

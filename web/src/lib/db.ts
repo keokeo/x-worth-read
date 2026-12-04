@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseTimeoutError, withTimeout } from "./deadline";
 import { isPersistableRating } from "./layer1";
+import { computePenaltyTotal, normalizePenalties, type RatingPenalty } from "../shared/scoring";
 import type {
   Layer1Metrics,
   LeaderboardResponse,
@@ -98,6 +99,17 @@ export interface StorageBackend {
 }
 
 const DEFAULT_GLOBAL_DAILY_HARD_LIMIT = 150;
+const DEFAULT_LEADERBOARD_CACHE_TTL_MS = 15_000;
+
+function resolveLeaderboardCacheTtl(raw?: number): number {
+  const pick = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), 300_000) : null;
+  return (
+    pick(raw) ??
+    pick(process.env.LEADERBOARD_CACHE_TTL_MS ? Number(process.env.LEADERBOARD_CACHE_TTL_MS) : undefined) ??
+    DEFAULT_LEADERBOARD_CACHE_TTL_MS
+  );
+}
 
 function resolveGlobalHardLimit(raw?: number): number {
   if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
@@ -136,11 +148,29 @@ interface RatingRow {
   substantive_reply_count: number;
   model: string;
   usage_json: string | null;
+  /** v1.1 新增可空列；旧行为 NULL / 缺失（列尚未迁移时 SELECT * 不含该键）。 */
+  penalties_json?: string | null;
   rated_at: string;
   expires_at: string;
 }
 
+/**
+ * 旧记录（NULL / 缺列）平滑回退为 `[]`；有值时再走一遍同一套确定性钳位（幂等），
+ * 被篡改的 JSON 结构无法注入非法毒点。JSON 语法损坏则抛错 → 该行不被公开服务。
+ */
+export function parseStoredPenalties(raw: unknown): RatingPenalty[] {
+  if (raw === null || raw === undefined || raw === "") return [];
+  if (typeof raw !== "string") throw new Error("invalid penalties_json");
+  return normalizePenalties(JSON.parse(raw));
+}
+
+/** 写库前再钳位一次（幂等），永远写合法 JSON 数组（无毒点写 "[]"，与旧行 NULL 区分）。 */
+function serializePenalties(record: Pick<RatingRecord, "penalties">): string {
+  return JSON.stringify(normalizePenalties(record.penalties));
+}
+
 function rowToRecord(row: RatingRow): RatingRecord {
+  const penalties = parseStoredPenalties(row.penalties_json);
   return {
     tweet_id: row.tweet_id,
     url: row.url,
@@ -159,6 +189,8 @@ function rowToRecord(row: RatingRow): RatingRecord {
       replies_35: Number(row.replies_35),
       metrics_20: Number(row.metrics_20),
     },
+    penalties,
+    penalty_total: computePenaltyTotal(penalties),
     tags: JSON.parse(row.tags_json) as string[],
     verdict: row.verdict,
     reply_sentiment: row.reply_sentiment,
@@ -341,7 +373,8 @@ export class SqliteStorage implements StorageBackend {
         model TEXT NOT NULL,
         usage_json TEXT,
         rated_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL
+        expires_at TEXT NOT NULL,
+        penalties_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_ratings_grade_score ON ratings (grade, total_score DESC);
       CREATE INDEX IF NOT EXISTS idx_ratings_rated_at ON ratings (rated_at DESC);
@@ -364,6 +397,15 @@ export class SqliteStorage implements StorageBackend {
       );
     `);
     this.ensureGlobalDailyCountersSchema();
+    this.ensureRatingsPenaltiesColumn();
+  }
+
+  /** SQLite 无 ADD COLUMN IF NOT EXISTS：先查表结构，缺列才加（幂等、只加可空列）。 */
+  private ensureRatingsPenaltiesColumn(): void {
+    const cols = this.db.prepare(`PRAGMA table_info(ratings)`).all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === "penalties_json")) {
+      this.db.exec(`ALTER TABLE ratings ADD COLUMN penalties_json TEXT;`);
+    }
   }
 
   private ensureGlobalDailyCountersSchema(): void {
@@ -414,14 +456,14 @@ export class SqliteStorage implements StorageBackend {
         grade, total_score, content_45, replies_35, metrics_20,
         tags_json, verdict, reply_sentiment, unique_value,
         replies_source, replies_notice, water_reply_count, substantive_reply_count,
-        model, usage_json, rated_at, expires_at
+        model, usage_json, rated_at, expires_at, penalties_json
       ) VALUES (
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?
+        ?, ?, ?, ?, ?
       )
       ON CONFLICT(tweet_id) DO UPDATE SET
         url = excluded.url,
@@ -449,7 +491,8 @@ export class SqliteStorage implements StorageBackend {
         model = excluded.model,
         usage_json = excluded.usage_json,
         rated_at = excluded.rated_at,
-        expires_at = excluded.expires_at
+        expires_at = excluded.expires_at,
+        penalties_json = excluded.penalties_json
     `);
     stmt.run(
       record.tweet_id,
@@ -478,7 +521,8 @@ export class SqliteStorage implements StorageBackend {
       record.model,
       record.usage ? JSON.stringify(record.usage) : null,
       record.rated_at,
-      record.expires_at
+      record.expires_at,
+      serializePenalties(record)
     );
   }
 
@@ -760,8 +804,10 @@ const PG_SCHEMA_SQL = `
     model TEXT NOT NULL,
     usage_json TEXT,
     rated_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    penalties_json TEXT
   );
+  ALTER TABLE ratings ADD COLUMN IF NOT EXISTS penalties_json TEXT;
   CREATE INDEX IF NOT EXISTS idx_ratings_expires_at ON ratings (expires_at);
   CREATE TABLE IF NOT EXISTS rate_limits (
     quota_key TEXT NOT NULL,
@@ -844,6 +890,18 @@ export class PostgresStorage implements StorageBackend {
   private readonly poolFactory: PgPoolFactory;
   private readonly queryTimeoutMs: number;
   private readonly connectTimeoutMs: number;
+  private readonly leaderboardCacheTtlMs: number;
+  /**
+   * Hot-path snapshot of the publicly servable rows (already parsed & guarded).
+   * The public leaderboard is the most-hit read and used to cost a full table
+   * scan + JSON.parse of every row per request; now one Neon round trip serves
+   * every request for `leaderboardCacheTtlMs`, concurrent misses share one query
+   * (single-flight), and a local saveRating invalidates it. Expiry is still
+   * re-checked per request in computeLeaderboardResponse.
+   */
+  private leaderboardSnapshot: { at: number; records: RatingRecord[] } | null = null;
+  private leaderboardInflight: Promise<RatingRecord[]> | null = null;
+  private leaderboardGeneration = 0;
 
   constructor(
     private readonly connectionString: string,
@@ -851,11 +909,54 @@ export class PostgresStorage implements StorageBackend {
       poolFactory?: PgPoolFactory;
       queryTimeoutMs?: number;
       connectTimeoutMs?: number;
+      /** 0 disables the snapshot. Default: env LEADERBOARD_CACHE_TTL_MS or 15s. */
+      leaderboardCacheTtlMs?: number;
     } = {}
   ) {
     this.poolFactory = options.poolFactory ?? defaultPgPoolFactory;
     this.queryTimeoutMs = options.queryTimeoutMs ?? PG_QUERY_TIMEOUT_MS;
     this.connectTimeoutMs = options.connectTimeoutMs ?? PG_CONNECT_TIMEOUT_MS;
+    this.leaderboardCacheTtlMs = resolveLeaderboardCacheTtl(options.leaderboardCacheTtlMs);
+  }
+
+  private invalidateLeaderboardSnapshot(): void {
+    this.leaderboardGeneration += 1;
+    this.leaderboardSnapshot = null;
+    this.leaderboardInflight = null;
+  }
+
+  private async loadLeaderboardRecords(nowIso: string): Promise<RatingRecord[]> {
+    const ttl = this.leaderboardCacheTtlMs;
+    const snap = this.leaderboardSnapshot;
+    if (ttl > 0 && snap && Date.now() - snap.at < ttl) return snap.records;
+    if (ttl > 0 && this.leaderboardInflight) return this.leaderboardInflight;
+
+    const generation = this.leaderboardGeneration;
+    const fetchRows = (async () => {
+      // Expired rows and historical non-X-Article rows are filtered in SQL so they
+      // never reach the public leaderboard or its stats.
+      const res = await this.q<RatingRow>(
+        "listLeaderboard",
+        `SELECT * FROM ratings WHERE expires_at > $1 AND is_article = TRUE ORDER BY total_score DESC, rated_at DESC`,
+        [nowIso]
+      );
+      return safeRowsToRecords(res.rows, nowIso);
+    })();
+    if (ttl <= 0) return fetchRows;
+
+    const inflight = fetchRows
+      .then((records) => {
+        // A save that landed while we were reading must not be masked by a stale snapshot.
+        if (generation === this.leaderboardGeneration) {
+          this.leaderboardSnapshot = { at: Date.now(), records };
+        }
+        return records;
+      })
+      .finally(() => {
+        if (this.leaderboardInflight === inflight) this.leaderboardInflight = null;
+      });
+    this.leaderboardInflight = inflight;
+    return inflight;
   }
 
   private bound<T>(op: string, promise: Promise<T>, timeoutMs?: number): Promise<T> {
@@ -1017,14 +1118,14 @@ export class PostgresStorage implements StorageBackend {
         grade, total_score, content_45, replies_35, metrics_20,
         tags_json, verdict, reply_sentiment, unique_value,
         replies_source, replies_notice, water_reply_count, substantive_reply_count,
-        model, usage_json, rated_at, expires_at
+        model, usage_json, rated_at, expires_at, penalties_json
       ) VALUES (
         $1, $2, $3, $4, $5,
         $6, $7, $8, $9, $10,
         $11, $12, $13, $14, $15,
         $16, $17, $18, $19,
         $20, $21, $22, $23,
-        $24, $25, $26, $27
+        $24, $25, $26, $27, $28
       )
       ON CONFLICT(tweet_id) DO UPDATE SET
         url = EXCLUDED.url,
@@ -1052,7 +1153,8 @@ export class PostgresStorage implements StorageBackend {
         model = EXCLUDED.model,
         usage_json = EXCLUDED.usage_json,
         rated_at = EXCLUDED.rated_at,
-        expires_at = EXCLUDED.expires_at
+        expires_at = EXCLUDED.expires_at,
+        penalties_json = EXCLUDED.penalties_json
 `,
       [
         record.tweet_id,
@@ -1082,27 +1184,20 @@ export class PostgresStorage implements StorageBackend {
         record.usage ? JSON.stringify(record.usage) : null,
         record.rated_at,
         record.expires_at,
+        serializePenalties(record),
       ]
         );
         await query("COMMIT");
       },
       options.timeoutMs
     );
+    this.invalidateLeaderboardSnapshot();
   }
 
   async listLeaderboard(query: LeaderboardQuery = {}): Promise<LeaderboardResponse> {
     const nowIso = query.nowIso ?? new Date().toISOString();
-    // Expired rows and historical non-X-Article rows are filtered in SQL so they
-    // never reach the public leaderboard or its stats.
-    const res = await this.q<RatingRow>(
-      "listLeaderboard",
-      `SELECT * FROM ratings WHERE expires_at > $1 AND is_article = TRUE ORDER BY total_score DESC, rated_at DESC`,
-      [nowIso]
-    );
-    return computeLeaderboardResponse(safeRowsToRecords(res.rows, nowIso), {
-      ...query,
-      nowIso,
-    });
+    const records = await this.loadLeaderboardRecords(nowIso);
+    return computeLeaderboardResponse(records, { ...query, nowIso });
   }
 
   async getDailyUsage(quotaKey: string, dayKey: string): Promise<number> {

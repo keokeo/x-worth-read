@@ -23,16 +23,21 @@ import {
   type RuntimeRequest,
   type RuntimeResponse,
 } from "./types";
+import {
+  GRADE_COLORS as SHARED_GRADE_COLORS,
+  GRADE_SHORT_LABELS,
+} from "../../web/src/shared/scoring";
 
 const PROCESSED_ATTR = "data-x-worthread-id";
 const BAR_CLASS = "x-worthread-inline-bar";
 
-const GRADE_COLORS: Record<RatingGrade, { bg: string; fg: string; label: string }> = {
-  S: { bg: "#059669", fg: "#FFFFFF", label: "S 必读" },
-  A: { bg: "#2563EB", fg: "#FFFFFF", label: "A 值得读" },
-  B: { bg: "#D97706", fg: "#FFFFFF", label: "B 扫一眼" },
-  C: { bg: "#DC2626", fg: "#FFFFFF", label: "C 偏水" },
-};
+const GRADE_COLORS: Record<RatingGrade, { bg: string; fg: string; label: string }> =
+  Object.fromEntries(
+    (["S", "A", "B", "C"] as const).map((g) => [
+      g,
+      { bg: SHARED_GRADE_COLORS[g].accent, fg: "#FFFFFF", label: `${g} ${GRADE_SHORT_LABELS[g]}` },
+    ])
+  ) as Record<RatingGrade, { bg: string; fg: string; label: string }>;
 
 const STATIC_BAR_CSS = `
 :host { display: block; margin: 6px 0 4px; }

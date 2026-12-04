@@ -2,11 +2,11 @@
 
 import { useState } from "react";
 import type { RatingGrade, RatingRecord } from "@/lib/types";
+import { ACTION_LABELS, formatPenaltySummary } from "@/shared/scoring";
 
 const GRADE_STYLE: Record<
   RatingGrade,
   {
-    label: string;
     topBorder: string;
     badgeBg: string;
     barColor: string;
@@ -14,28 +14,24 @@ const GRADE_STYLE: Record<
   }
 > = {
   S: {
-    label: "必读",
     topBorder: "border-t-[5px] border-t-[#059669]",
     badgeBg: "bg-gradient-to-br from-[#059669] to-[#10B981]",
     barColor: "#059669",
     pillClass: "bg-[#D1FAE5] text-[#065F46]",
   },
   A: {
-    label: "值得读",
     topBorder: "border-t-[5px] border-t-[#2563EB]",
     badgeBg: "bg-gradient-to-br from-[#1D4ED8] to-[#3B82F6]",
     barColor: "#2563EB",
     pillClass: "bg-[#DBEAFE] text-[#1E40AF]",
   },
   B: {
-    label: "扫一眼",
     topBorder: "border-t-[5px] border-t-[#D97706]",
     badgeBg: "bg-gradient-to-br from-[#B45309] to-[#F59E0B]",
     barColor: "#D97706",
     pillClass: "bg-[#FEF3C7] text-[#92400E]",
   },
   C: {
-    label: "偏水跳过",
     topBorder: "border-t-[5px] border-t-[#DC2626]",
     badgeBg: "bg-gradient-to-br from-[#B91C1C] to-[#EF4444]",
     barColor: "#DC2626",
@@ -68,6 +64,9 @@ export function RatingCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const style = GRADE_STYLE[rating.grade] ?? GRADE_STYLE.B;
+  const actionLabel = ACTION_LABELS[rating.grade] ?? ACTION_LABELS.B;
+  // Legacy cached rows have no penalties → null → no strip (never fake "0 毒点").
+  const penaltySummary = formatPenaltySummary(rating.penalties);
 
   const contentPct = Math.round((rating.breakdown.content_45 / 45) * 100);
   const repliesPct = Math.round((rating.breakdown.replies_35 / 35) * 100);
@@ -91,7 +90,7 @@ export function RatingCard({
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-[15px] font-extrabold text-[#0F172A]">
-                  {style.label} · {rating.total_score}/100
+                  {actionLabel} · {rating.total_score}/100
                 </span>
                 {cached !== undefined && (
                   <span
@@ -169,6 +168,17 @@ export function RatingCard({
             </div>
           </div>
         </div>
+
+        {/* Toxic-point penalty strip (only when the model flagged penalties) */}
+        {penaltySummary && (
+          <div
+            role="note"
+            className="mb-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-1.5 text-[12px] font-bold leading-snug text-[#B91C1C]"
+            title={rating.penalties.map((p) => `${p.label}：${p.reason}`).join("\n")}
+          >
+            ⚠ {penaltySummary}
+          </div>
+        )}
 
         {/* Title & Author */}
         <h3 className="mb-2.5 line-clamp-2 text-[15px] font-extrabold leading-snug text-[#1E293B]">

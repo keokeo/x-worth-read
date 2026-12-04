@@ -16,6 +16,7 @@ import {
   type RuntimeRequest,
   type SettingsUpdatedBroadcast,
 } from "./types";
+import { computePenaltyTotal, normalizePenalties } from "../../web/src/shared/scoring";
 
 const TWEET_ID_REGEX = /^\d{15,22}$/;
 const GEMINI_MODEL_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -628,6 +629,10 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     return null;
   }
 
+  // Optional v1.1 field: re-clamped locally with the shared deterministic rules
+  // (never trusts upstream penalty_total). Legacy records → [] / 0.
+  const penalties = normalizePenalties(raw.penalties);
+
   return {
     tweet_id: raw.tweet_id,
     url: raw.url,
@@ -642,6 +647,8 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     grade: raw.grade as RatingGrade,
     total_score: raw.total_score,
     breakdown,
+    penalties,
+    penalty_total: computePenaltyTotal(penalties),
     tags,
     verdict: raw.verdict,
     reply_sentiment: raw.reply_sentiment,

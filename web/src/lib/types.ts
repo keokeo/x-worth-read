@@ -1,4 +1,17 @@
-export type RatingGrade = "S" | "A" | "B" | "C";
+import type {
+  Layer1Metrics,
+  RatingBreakdown,
+  RatingGrade,
+  RatingPenalty,
+} from "../shared/scoring";
+
+export type {
+  Layer1Metrics,
+  PenaltyType,
+  RatingBreakdown,
+  RatingGrade,
+  RatingPenalty,
+} from "../shared/scoring";
 
 export type RepliesSource = "twitterapi.io" | "unavailable";
 
@@ -8,14 +21,6 @@ export interface RawTweetMetrics {
   replies: number;
   retweets: number;
   views: number;
-}
-
-export interface Layer1Metrics extends RawTweetMetrics {
-  char_len: number;
-  estimated_read_mins: number;
-  bookmark_to_like_ratio: number;
-  reply_to_like_ratio: number;
-  engagement_rate_pct: number;
 }
 
 export interface FetchedTweet {
@@ -51,12 +56,6 @@ export interface FilteredRepliesResult {
   substantive_reply_count: number;
 }
 
-export interface RatingBreakdown {
-  content_45: number;
-  replies_35: number;
-  metrics_20: number;
-}
-
 export interface ModelUsage {
   prompt_tokens: number;
   candidate_tokens: number;
@@ -79,6 +78,12 @@ export interface RatingRecord {
   grade: RatingGrade;
   total_score: number;
   breakdown: RatingBreakdown;
+  /**
+   * v1.1 毒点扣分项（已确定性钳位）。旧缓存记录读取时平滑回退为 `[]`。
+   */
+  penalties: RatingPenalty[];
+  /** clamp(sum(penalties.points), -30, 0)；始终由 penalties 派生，旧记录为 0。 */
+  penalty_total: number;
   tags: string[];
   verdict: string;
   reply_sentiment: string;

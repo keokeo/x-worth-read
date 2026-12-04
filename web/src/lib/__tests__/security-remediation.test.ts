@@ -120,6 +120,9 @@ function makeFakeVertexResult(): VertexRatingResult {
     normalized: {
       grade: "S",
       total_score: 88,
+      raw_total: 88,
+      penalty_total: 0,
+      penalties: [],
       breakdown: { content_45: 42, replies_35: 27, metrics_20: 19 },
       tags: ["硬核实测", "可复现"],
       verdict: "一手实测含金量很高。",

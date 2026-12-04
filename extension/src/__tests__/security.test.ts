@@ -53,6 +53,8 @@ function makeValidRating(overrides: Partial<RatingRecord> = {}): RatingRecord {
       replies_35: 27,
       metrics_20: 19,
     },
+    penalties: [],
+    penalty_total: 0,
     tags: ["硬核实测", "可复现"],
     verdict: "一手硬核实测，非常值得精读。",
     reply_sentiment: "样本评论稀疏/未展开。",

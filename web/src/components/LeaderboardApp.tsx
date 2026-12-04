@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { LeaderboardResponse, RateApiResponse } from "@/lib/types";
+import { GRADE_SHORT_LABELS as G } from "@/shared/scoring";
 import { RatingCard } from "./RatingCard";
 
 type ViewFilter = "all" | "good" | "avoid" | "S" | "A" | "B" | "C";
@@ -221,10 +222,10 @@ export function LeaderboardApp({
                   { id: "all", label: `全部已评 (${data.stats.total_rated})` },
                   { id: "good", label: `S/A 精选好文 (${goodCount})` },
                   { id: "avoid", label: `B/C 避雷反面教材 (${avoidCount})` },
-                  { id: "S", label: `S 必读 (${data.stats.s_count})` },
-                  { id: "A", label: `A 值得读 (${data.stats.a_count})` },
-                  { id: "B", label: `B 扫一眼 (${data.stats.b_count})` },
-                  { id: "C", label: `C 偏水 (${data.stats.c_count})` },
+                  { id: "S", label: `S ${G.S} (${data.stats.s_count})` },
+                  { id: "A", label: `A ${G.A} (${data.stats.a_count})` },
+                  { id: "B", label: `B ${G.B} (${data.stats.b_count})` },
+                  { id: "C", label: `C ${G.C} (${data.stats.c_count})` },
                 ] as const
               ).map((tab) => {
                 const active = view === tab.id;

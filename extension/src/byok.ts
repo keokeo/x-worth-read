@@ -11,12 +11,20 @@ import {
   type ByokTransitionOp,
   type ByokTransitionRecord,
   type ByokTransitionState,
-  type Layer1Metrics,
-  type RatingBreakdown,
-  type RatingGrade,
   type RatingRecord,
   type RuntimeResponse,
 } from "./types";
+import {
+  buildScoringSystemPrompt,
+  computeLayer1Metrics,
+  filterWaterReplies,
+  gradeFromScore,
+  isWaterReply,
+  normalizeModelRating,
+  toSafeCount,
+  truncateContentForModel,
+  type NormalizedModelRating,
+} from "../../web/src/shared/scoring";
 
 export const BYOK_SECRETS_KEY = "x_worthread_byok_secrets";
 const TWEET_ID_REGEX = /^\d{15,22}$/;
@@ -38,14 +46,8 @@ export class ByokInvalidModelOutputError extends Error {
   }
 }
 
-const VALID_BYOK_GRADES = new Set<RatingGrade>(["S", "A", "B", "C"]);
-
-export function byokGradeFromScore(totalScore: number): RatingGrade {
-  if (totalScore >= 85) return "S";
-  if (totalScore >= 75) return "A";
-  if (totalScore >= 60) return "B";
-  return "C";
-}
+/** Same grade thresholds as the backend (single implementation in shared/scoring). */
+export const byokGradeFromScore = gradeFromScore;
 
 const BYOK_SYNC_FORBIDDEN_KEYS = [
   BYOK_SECRETS_KEY,
@@ -76,34 +78,8 @@ export async function ensureTrustedLocalStorageAccess(): Promise<void> {
   }
 }
 
-export const BYOK_SYSTEM_PROMPT = `你是「X 长文避雷评分插件」的评分引擎。请对输入的一篇 X 长文独立打分，严禁当「老好人」——高收藏、长字数、多回复都不等于高质量，必须把标题党、标题承诺正文未兑现、二手整理、清单凑字、灰区风险、互粉水评直接揪出来扣分；同时不能因为低曝光/低总赞误杀硬核一手实测。
-
-【三层防骗评分量表（满分 100）】
-1. 正文含金量（0–45 分）：
-   - 40–45：作者亲自跑通的一手硬核实测，含具体参数/报错/精确账单/可复现命令或脚本，几乎无注水。
-   - 30–39：有真实经验、真实营收/实盘数据或深刻商业洞察托底（深度思考/商业复盘不强求脚本），但有铺垫、松散或前提限制。
-   - 20–29：二手整理笔记、通用常识科普、工具名录罗列、标题未兑现、或夹带推广/返佣/灰区高风险操作。
-   - 0–19：纯 AI 洗稿空话、情绪鸡汤、硬广软文。
-2. 去水后的评论区风向（0–35 分）：
-   - 先剔除作者自回及低信息量水评（如「666/收藏了/持续关注/我也要学/非常有帮助/感谢分享/求回关」等）。
-   - 若评论区大量质疑风险（掉订阅、过时、收不到款、前半段太啰嗦）或清一色互粉客套水评，必须扣至 ≤22 分。
-   - 若 top_replies_sample 为空或少于 3 条，按中性保守给 24–28 分，并如实写「样本评论稀疏/未展开」，严禁编造评论内容！
-3. 互动比值与防误杀（0–20 分）：
-   - 严禁超过 20 分！综合看藏赞比、互动率与有效评论纯度，不盲信绝对赞数。
-
-【等级换算】
-S: >=85 | A: 75–84 | B: 60–74 | C: <60
-
-只返回严格 JSON 对象，字段如下：
-{
-  "grade": "S"|"A"|"B"|"C",
-  "total_score": 0-100整数(必须等于三项之和),
-  "breakdown": {"content_45": int, "replies_35": int, "metrics_20": int},
-  "tags": ["短标签1", "短标签2", "短标签3"],
-  "verdict": "1句定性判词(<=45字，犀利说人话)",
-  "reply_sentiment": "1句去水评论区风向(<=45字，无样本如实说明)",
-  "unique_value": "1句唯一干货点或省时读法建议(<=45字)"
-}`;
+/** Same prompt body as the Vertex backend (shared/scoring.buildScoringSystemPrompt). */
+export const BYOK_SYSTEM_PROMPT = /* @__PURE__ */ buildScoringSystemPrompt("评分引擎");
 
 /**
  * Tri-state BYOK status. Privacy-sensitive callers (public cache lookups that
@@ -544,254 +520,30 @@ interface RawReply {
   likes: number;
 }
 
-interface FilteredReplies {
-  substantive_replies: RawReply[];
-  water_reply_count: number;
-  author_self_reply_count: number;
-  substantive_reply_count: number;
-}
+/** Shared Layer-1 water-reply filter (identical to the backend implementation). */
+export const isByokWaterReply = isWaterReply;
 
-const WATER_REPLY_EXACT_OR_PHRASE =
-  /^(?:666+|牛[啊呀逼了哇]?|太牛[了啦]?|好牛|真牛|强[啊呀了]?|太强[了啦]?|赞[啊呀了]?|点赞|已赞|收藏[了啦]?|已收藏|先收藏|收藏了慢慢看|收藏吃灰|收藏四连|一键三连|三连|mark[了啦]?|马住|码住|先码|持续关注|已关注|关注了|互关|求回关|回关|互粉|我也要学|学到了|受教了|涨知识了?|非常有帮助|很有帮助|很有启发|太有用了?|干货满满|全是干货|感谢分享|谢谢分享|谢分享|多谢分享|好文|好文章|顶[一个]?|支持[一下]?|求资料|求带|求拉群|滴滴|已私|安排|厉害[了啦]?|绝了|yyds|great\s+post|nice\s+post|good\s+post|awesome\s+post|bookmarked|saved|thanks\s+for\s+sharing|thank\s+you\s+for\s+sharing|thanks|thank\s+you|thx|ty|following|followed|nice|awesome|amazing|fire|gold|helpful|valuable|love\s+this|well\s+said|spot\s+on|100%)[!！。.,，~～\s]*$/i;
-
-const WATER_MUTUAL_PRAISE_SUBSTR =
-  /(?:求回关|互关互粉|收藏四连|感谢大佬分享|持续关注大佬|已关注求回关)/i;
-
-function stripMentionsAndNoise(text: string): string {
-  return text
-    .replace(/@[A-Za-z0-9_]+/g, " ")
-    .replace(/https?:\/\/\S+/gi, " ")
-    .replace(/[\p{Emoji_Presentation}\p{Extended_Pictographic}]/gu, " ")
-    .replace(/[！!？?。.,，、~～\-_=+()（）【】\[\]<>《》"'“”‘’·•:;：；/\\|]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-export function isByokWaterReply(text: string): boolean {
-  const stripped = stripMentionsAndNoise(text);
-  if (!stripped) return true;
-  const compact = stripped.replace(/\s+/g, "");
-  if (compact.length <= 4) return true;
-  if (WATER_REPLY_EXACT_OR_PHRASE.test(stripped)) return true;
-  if (compact.length <= 16 && WATER_MUTUAL_PRAISE_SUBSTR.test(compact)) {
-    return true;
-  }
-  return false;
-}
-
-export function filterByokWaterReplies(
-  replies: RawReply[],
-  authorHandle: string
-): FilteredReplies {
-  const normalizedAuthor = authorHandle.trim().toLowerCase();
-  const substantive: RawReply[] = [];
-  let waterCount = 0;
-  let authorSelfCount = 0;
-
-  for (const reply of replies) {
-    if (
-      normalizedAuthor &&
-      reply.author_handle.trim().toLowerCase() === normalizedAuthor
-    ) {
-      authorSelfCount += 1;
-      continue;
-    }
-    if (isByokWaterReply(reply.text)) {
-      waterCount += 1;
-      continue;
-    }
-    substantive.push(reply);
-  }
-
-  return {
-    substantive_replies: substantive,
-    water_reply_count: waterCount,
-    author_self_reply_count: authorSelfCount,
-    substantive_reply_count: substantive.length,
-  };
-}
-
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
-}
-
-function toSafeCount(value: unknown): number {
-  const n = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(n) || n < 0) return 0;
-  return Math.floor(n);
-}
-
-function computeMetrics(
-  content: string,
-  raw: {
-    likes: number;
-    bookmarks: number;
-    replies: number;
-    retweets: number;
-    views: number;
-  }
-): Layer1Metrics {
-  const charLen = content.trim().length;
-  const estimatedReadMins = Math.max(1, Math.round(charLen / 550));
-  const likes = toSafeCount(raw.likes);
-  const bookmarks = toSafeCount(raw.bookmarks);
-  const replies = toSafeCount(raw.replies);
-  const retweets = toSafeCount(raw.retweets);
-  const views = toSafeCount(raw.views);
-
-  return {
-    likes,
-    bookmarks,
-    replies,
-    retweets,
-    views,
-    char_len: charLen,
-    estimated_read_mins: estimatedReadMins,
-    bookmark_to_like_ratio: likes > 0 ? round2(bookmarks / likes) : 0,
-    reply_to_like_ratio: likes > 0 ? round2(replies / likes) : 0,
-    engagement_rate_pct:
-      views > 0
-        ? round2(((likes + bookmarks + replies + retweets) / views) * 100)
-        : 0,
-  };
-}
-
-function truncateContentForModel(text: string): {
-  text: string;
-  truncated: boolean;
-} {
-  const trimmed = text.trim();
-  if (trimmed.length <= 6000) {
-    return { text: trimmed, truncated: false };
-  }
-  const head = trimmed.slice(0, 3000);
-  const midStart = Math.max(3000, Math.floor((trimmed.length - 1500) / 2));
-  const mid = trimmed.slice(midStart, midStart + 1500);
-  const tail = trimmed.slice(-1500);
-  return {
-    text: `${head}\n\n[...中段截取...]\n\n${mid}\n\n[...后段截取...]\n\n${tail}`,
-    truncated: true,
-  };
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isValidScoreInRange(
-  value: unknown,
-  min: number,
-  max: number
-): value is number {
-  return (
-    typeof value === "number" &&
-    Number.isFinite(value) &&
-    value >= min &&
-    value <= max
-  );
-}
-
-function requireNonEmptyBoundedString(value: unknown, maxLen: number): string {
-  if (typeof value !== "string") {
-    throw new ByokInvalidModelOutputError();
-  }
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    throw new ByokInvalidModelOutputError();
-  }
-  return trimmed.slice(0, maxLen);
+export function filterByokWaterReplies(replies: RawReply[], authorHandle: string) {
+  return filterWaterReplies(replies, authorHandle);
 }
 
 /**
- * Strictly validates and normalizes the JSON object returned by the BYOK Gemini model.
- * Never fabricates default grades/scores/verdicts for `{}` or incomplete objects;
- * throws ByokInvalidModelOutputError with a fixed safe message on any invalid payload.
+ * Strictly validates and normalizes the JSON object returned by the BYOK Gemini
+ * model with the exact same contract as the backend (shared/scoring
+ * `normalizeModelRating`): never fabricates defaults for `{}` / incomplete
+ * objects, clamps optional `penalties`, and recomputes total_score / grade as
+ * clamp(raw_total + penalty_total, 0, 100). Throws ByokInvalidModelOutputError
+ * with a fixed safe message on any invalid payload.
  */
 export function validateAndNormalizeByokModelOutput(
   raw: unknown,
   repliesUnavailable: boolean
-): {
-  grade: RatingGrade;
-  total_score: number;
-  breakdown: RatingBreakdown;
-  tags: string[];
-  verdict: string;
-  reply_sentiment: string;
-  unique_value: string;
-} {
-  if (!isPlainObject(raw)) {
-    throw new ByokInvalidModelOutputError();
-  }
-
-  if (
-    typeof raw.grade !== "string" ||
-    !VALID_BYOK_GRADES.has(raw.grade as RatingGrade)
-  ) {
-    throw new ByokInvalidModelOutputError();
-  }
-
-  if (!isValidScoreInRange(raw.total_score, 0, 100)) {
-    throw new ByokInvalidModelOutputError();
-  }
-
-  if (!isPlainObject(raw.breakdown)) {
-    throw new ByokInvalidModelOutputError();
-  }
-  const rawBreakdown = raw.breakdown;
-  if (
-    !isValidScoreInRange(rawBreakdown.content_45, 0, 45) ||
-    !isValidScoreInRange(rawBreakdown.replies_35, 0, 35) ||
-    !isValidScoreInRange(rawBreakdown.metrics_20, 0, 20)
-  ) {
-    throw new ByokInvalidModelOutputError();
-  }
-  const content45 = Math.round(rawBreakdown.content_45);
-  const replies35 = Math.round(rawBreakdown.replies_35);
-  const metrics20 = Math.round(rawBreakdown.metrics_20);
-
-  // Same contract as the backend (layer1.normalizeAndClampModelRating): the
-  // authoritative total is the sum of the validated breakdown, and the grade is
-  // derived from that total, so a self-inconsistent model answer (e.g. "S" with
-  // a 60-point breakdown) can never surface a mislabeled grade.
-  const derivedTotal = content45 + replies35 + metrics20;
-  const derivedGrade = byokGradeFromScore(derivedTotal);
-
-  if (!Array.isArray(raw.tags) || raw.tags.length === 0 || raw.tags.length > 12) {
-    throw new ByokInvalidModelOutputError();
-  }
-  const tags: string[] = [];
-  for (const t of raw.tags) {
-    if (typeof t !== "string" || t.trim().length === 0) {
-      throw new ByokInvalidModelOutputError();
-    }
-    if (tags.length < 4) {
-      tags.push(t.trim().slice(0, 18));
-    }
-  }
-
-  const verdict = requireNonEmptyBoundedString(raw.verdict, 90);
-  let replySentiment = requireNonEmptyBoundedString(raw.reply_sentiment, 90);
-  if (
-    repliesUnavailable &&
-    !/(未配置|未展开|稀疏|降级|缺失|暂无)/.test(replySentiment)
-  ) {
-    replySentiment = `评论源未配置，按保守分处理（${replySentiment.slice(0, 55)}）`;
-  }
-  const uniqueValue = requireNonEmptyBoundedString(raw.unique_value, 90);
-
-  return {
-    grade: derivedGrade,
-    total_score: derivedTotal,
-    breakdown: {
-      content_45: content45,
-      replies_35: replies35,
-      metrics_20: metrics20,
-    },
-    tags,
-    verdict,
-    reply_sentiment: replySentiment,
-    unique_value: uniqueValue,
-  };
+): NormalizedModelRating {
+  return normalizeModelRating(
+    raw,
+    { repliesUnavailable },
+    () => new ByokInvalidModelOutputError()
+  );
 }
 
 function createTimeoutSignal(ms: number): AbortSignal | undefined {
@@ -1096,7 +848,7 @@ export async function rateTweetWithByok(
     }
   }
 
-  const metrics = computeMetrics(content, {
+  const metrics = computeLayer1Metrics(content, {
     likes: toSafeCount(tweet.likes),
     bookmarks: toSafeCount(tweet.bookmarks),
     replies: toSafeCount(tweet.replies),
@@ -1261,6 +1013,8 @@ export async function rateTweetWithByok(
     grade: normalized.grade,
     total_score: normalized.total_score,
     breakdown: normalized.breakdown,
+    penalties: normalized.penalties,
+    penalty_total: normalized.penalty_total,
     tags: normalized.tags,
     verdict: normalized.verdict,
     reply_sentiment: normalized.reply_sentiment,

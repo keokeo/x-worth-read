@@ -129,6 +129,8 @@ function makeRecord(overrides: Partial<RatingRecord> = {}): RatingRecord {
     grade: "A",
     total_score: 82,
     breakdown: { content_45: 38, replies_35: 27, metrics_20: 17 },
+    penalties: [],
+    penalty_total: 0,
     tags: ["实战"],
     verdict: "值得读",
     reply_sentiment: "评论正面",
@@ -320,6 +322,9 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
             normalized: {
               grade: "C",
               total_score: 0,
+              raw_total: 0,
+              penalty_total: 0,
+              penalties: [],
               breakdown: { content_45: 0, replies_35: 0, metrics_20: 0 },
               tags: ["X 长文"],
               verdict: "已完成综合评级，请结合分项分决定是否精读。",

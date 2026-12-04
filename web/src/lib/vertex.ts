@@ -9,6 +9,7 @@ import {
   truncateContentForModel,
   type NormalizedModelRating,
 } from "./layer1";
+import { buildScoringSystemPrompt } from "../shared/scoring";
 import type {
   FetchedTweet,
   FilteredRepliesResult,
@@ -28,34 +29,8 @@ export const MODEL_CALL_TIMEOUT_MS = 38_000;
 /** Below this remaining budget a model call is not attempted at all (503, refundable). */
 export const MIN_MODEL_ATTEMPT_MS = 3_000;
 
-export const VERTEX_SYSTEM_PROMPT = `你是「X 长文避雷评分插件」的生产后端评分引擎。请对输入的一篇 X 长文独立打分，严禁当「老好人」——高收藏、长字数、多回复都不等于高质量，必须把标题党、标题承诺正文未兑现、二手整理、清单凑字、灰区风险、互粉水评直接揪出来扣分；同时不能因为低曝光/低总赞误杀硬核一手实测。
-
-【三层防骗评分量表（满分 100）】
-1. 正文含金量（0–45 分）：
-   - 40–45：作者亲自跑通的一手硬核实测，含具体参数/报错/精确账单/可复现命令或脚本，几乎无注水。
-   - 30–39：有真实经验、真实营收/实盘数据或深刻商业洞察托底（深度思考/商业复盘不强求脚本），但有铺垫、松散或前提限制。
-   - 20–29：二手整理笔记、通用常识科普、工具名录罗列、标题未兑现、或夹带推广/返佣/灰区高风险操作。
-   - 0–19：纯 AI 洗稿空话、情绪鸡汤、硬广软文。
-2. 去水后的评论区风向（0–35 分）：
-   - 先剔除作者自回及低信息量水评（如「666/收藏了/持续关注/我也要学/非常有帮助/感谢分享/求回关」等）。
-   - 若评论区大量质疑风险（掉订阅、过时、收不到款、前半段太啰嗦）或清一色互粉客套水评，必须扣至 ≤22 分。
-   - 若 top_replies_sample 为空或少于 3 条，按中性保守给 24–28 分，并如实写「样本评论稀疏/未展开」，严禁编造评论内容！
-3. 互动比值与防误杀（0–20 分）：
-   - 严禁超过 20 分！综合看藏赞比、互动率与有效评论纯度，不盲信绝对赞数。
-
-【等级换算】
-S: >=85 | A: 75–84 | B: 60–74 | C: <60
-
-只返回严格 JSON 对象，字段如下：
-{
-  "grade": "S"|"A"|"B"|"C",
-  "total_score": 0-100整数(必须等于三项之和),
-  "breakdown": {"content_45": int, "replies_35": int, "metrics_20": int},
-  "tags": ["短标签1", "短标签2", "短标签3"],
-  "verdict": "1句定性判词(<=45字，犀利说人话)",
-  "reply_sentiment": "1句去水评论区风向(<=45字，无样本如实说明)",
-  "unique_value": "1句唯一干货点或省时读法建议(<=45字)"
-}`;
+/** 与扩展 BYOK 共用同一份 Prompt 正文（见 shared/scoring.buildScoringSystemPrompt）。 */
+export const VERTEX_SYSTEM_PROMPT = /* @__PURE__ */ buildScoringSystemPrompt("生产后端评分引擎");
 
 export class VertexUnavailableError extends Error {
   readonly code = "MODEL_UNAVAILABLE";

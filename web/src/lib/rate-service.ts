@@ -494,6 +494,8 @@ export async function rateOrGetCachedTweet(params: {
         grade: vertexResult.normalized.grade,
         total_score: vertexResult.normalized.total_score,
         breakdown: vertexResult.normalized.breakdown,
+        penalties: vertexResult.normalized.penalties,
+        penalty_total: vertexResult.normalized.penalty_total,
         tags: vertexResult.normalized.tags,
         verdict: vertexResult.normalized.verdict,
         reply_sentiment: vertexResult.normalized.reply_sentiment,

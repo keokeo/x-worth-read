@@ -11,5 +11,5 @@
     "esModuleInterop": true,
     "types": ["chrome"]
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "../web/src/shared/**/*.ts"]
 }

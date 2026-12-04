@@ -1,23 +1,17 @@
-export type RatingGrade = "S" | "A" | "B" | "C";
+import type {
+  Layer1Metrics,
+  RatingBreakdown,
+  RatingGrade,
+  RatingPenalty,
+} from "../../web/src/shared/scoring";
 
-export interface Layer1Metrics {
-  likes: number;
-  bookmarks: number;
-  replies: number;
-  retweets: number;
-  views: number;
-  char_len: number;
-  estimated_read_mins: number;
-  bookmark_to_like_ratio: number;
-  reply_to_like_ratio: number;
-  engagement_rate_pct: number;
-}
-
-export interface RatingBreakdown {
-  content_45: number;
-  replies_35: number;
-  metrics_20: number;
-}
+export type {
+  Layer1Metrics,
+  PenaltyType,
+  RatingBreakdown,
+  RatingGrade,
+  RatingPenalty,
+} from "../../web/src/shared/scoring";
 
 export interface RatingRecord {
   tweet_id: string;
@@ -33,6 +27,10 @@ export interface RatingRecord {
   grade: RatingGrade;
   total_score: number;
   breakdown: RatingBreakdown;
+  /** v1.1 毒点扣分项（validateRatingRecord 重新钳位；旧缓存/旧后端回退为 []）。 */
+  penalties: RatingPenalty[];
+  /** 始终由 penalties 在本地派生，不信任上游传值。 */
+  penalty_total: number;
   tags: string[];
   verdict: string;
   reply_sentiment: string;

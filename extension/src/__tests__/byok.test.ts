@@ -851,7 +851,12 @@ describe("BYOK storage isolation, manifest ID, and direct rating pipeline", () =
     };
 
     // Valid complete payload succeeds
-    expect(validateAndNormalizeByokModelOutput(validRaw, true)).toEqual(validRaw);
+    expect(validateAndNormalizeByokModelOutput(validRaw, true)).toEqual({
+      ...validRaw,
+      raw_total: 82,
+      penalty_total: 0,
+      penalties: [],
+    });
 
     // Self-inconsistent but well-formed answer: grade/total are re-derived from the
     // validated breakdown (backend contract), never trusted blindly.

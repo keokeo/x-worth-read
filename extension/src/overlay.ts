@@ -4,38 +4,16 @@ import { buildSafeBackendUrl } from "./security";
 import {
   DEFAULT_SETTINGS,
   type ExtensionSettings,
-  type RatingGrade,
   type RatingRecord,
 } from "./types";
+import {
+  ACTION_LABELS,
+  GRADE_COLORS,
+  formatPenaltySummary,
+} from "../../web/src/shared/scoring";
 
 const OVERLAY_HOST_ID = "x-worthread-overlay-host";
 const overlayShadowRoots = new WeakMap<HTMLElement, ShadowRoot>();
-
-const GRADE_META: Record<
-  RatingGrade,
-  { label: string; color: string; grad: string }
-> = {
-  S: {
-    label: "必读",
-    color: "#059669",
-    grad: "linear-gradient(135deg, #059669, #10B981)",
-  },
-  A: {
-    label: "值得读",
-    color: "#2563EB",
-    grad: "linear-gradient(135deg, #1D4ED8, #3B82F6)",
-  },
-  B: {
-    label: "扫一眼",
-    color: "#D97706",
-    grad: "linear-gradient(135deg, #B45309, #F59E0B)",
-  },
-  C: {
-    label: "偏水跳过",
-    color: "#DC2626",
-    grad: "linear-gradient(135deg, #B91C1C, #EF4444)",
-  },
-};
 
 const STATIC_OVERLAY_CSS = `
 :host { all: initial; }
@@ -112,6 +90,18 @@ const STATIC_OVERLAY_CSS = `
   flex-shrink: 0;
 }
 .close-btn:hover { background: #E2E8F0; color: #0F172A; }
+.penalty {
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid #FECACA;
+  background: #FEF2F2;
+  color: #B91C1C;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.45;
+  word-break: break-word;
+}
 .bars {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -323,7 +313,12 @@ export function showFloatingRatingCard(
 
   const shadow = host.attachShadow({ mode: "closed" });
   overlayShadowRoots.set(host, shadow);
-  const meta = GRADE_META[rating.grade] ?? GRADE_META.B;
+  const colors = GRADE_COLORS[rating.grade] ?? GRADE_COLORS.B;
+  const meta = {
+    label: ACTION_LABELS[rating.grade] ?? ACTION_LABELS.B,
+    color: colors.accent,
+    grad: `linear-gradient(135deg, ${colors.gradStart}, ${colors.gradEnd})`,
+  };
   const tagStatus = evaluateLocalTagFilter(rating.tags, settings);
 
   const styleEl = document.createElement("style");
@@ -376,6 +371,16 @@ export function showFloatingRatingCard(
   bars.appendChild(createBarBox("评论", rating.breakdown.replies_35, 35, "#D97706"));
   bars.appendChild(createBarBox("互动", rating.breakdown.metrics_20, 20, "#2563EB"));
   card.appendChild(bars);
+
+  // Toxic-point penalty strip: only when penalties exist (legacy cache → none,
+  // never a fake "0 毒点"). Pure textContent, zero HTML interpolation.
+  const penaltySummary = formatPenaltySummary(rating.penalties);
+  if (penaltySummary) {
+    const strip = createEl("div", "penalty", `⚠ ${penaltySummary}`);
+    strip.setAttribute("role", "note");
+    strip.title = rating.penalties.map((p) => `${p.label}：${p.reason}`).join("\n");
+    card.appendChild(strip);
+  }
 
   // Tags
   const tagsWrap = createEl("div", "tags");

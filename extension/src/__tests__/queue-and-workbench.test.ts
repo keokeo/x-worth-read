@@ -93,6 +93,8 @@ function makeRating(
       replies_35: 29,
       metrics_20: 19,
     },
+    penalties: [],
+    penalty_total: 0,
     tags: ["硬核实测", "AI"],
     verdict: "一手硬核实测，含完整数据和代码，强烈推荐精读。",
     reply_sentiment: "评论区多为实操追问，正向认可高。",
