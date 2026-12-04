@@ -300,7 +300,7 @@ export function renderQueueItemsDom(
       const gradeColor = (GRADE_STYLE[item.rating.grade] ?? GRADE_STYLE.B).bg;
       verdictEl.style.borderLeftColor = gradeColor;
       card.appendChild(verdictEl);
-      const penaltySummary = formatPenaltySummary(item.rating.penalties);
+      const penaltySummary = formatPenaltySummary(item.rating.penalties ?? []);
       if (penaltySummary) {
         card.appendChild(createEl("div", "q-penalty", `⚠ ${penaltySummary}`));
       }

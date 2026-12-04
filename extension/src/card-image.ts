@@ -214,7 +214,7 @@ export function computeRatingCardLayout(
   const header = take(M.headerH, 14);
   const bars = take(M.barsH, 14);
 
-  const penaltySummary = formatPenaltySummary(rating.penalties);
+  const penaltySummary = formatPenaltySummary(rating.penalties ?? []);
   let penalty: RatingCardLayout["penalty"] = null;
   if (penaltySummary) {
     const lines = wrapTextLines(

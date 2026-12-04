@@ -374,11 +374,12 @@ export function showFloatingRatingCard(
 
   // Toxic-point penalty strip: only when penalties exist (legacy cache → none,
   // never a fake "0 毒点"). Pure textContent, zero HTML interpolation.
-  const penaltySummary = formatPenaltySummary(rating.penalties);
+  const penalties = rating.penalties ?? [];
+  const penaltySummary = formatPenaltySummary(penalties);
   if (penaltySummary) {
     const strip = createEl("div", "penalty", `⚠ ${penaltySummary}`);
     strip.setAttribute("role", "note");
-    strip.title = rating.penalties.map((p) => `${p.label}：${p.reason}`).join("\n");
+    strip.title = penalties.map((p) => `${p.label}：${p.reason}`).join("\n");
     card.appendChild(strip);
   }
 

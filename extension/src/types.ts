@@ -27,10 +27,14 @@ export interface RatingRecord {
   grade: RatingGrade;
   total_score: number;
   breakdown: RatingBreakdown;
-  /** v1.1 毒点扣分项（validateRatingRecord 重新钳位；旧缓存/旧后端回退为 []）。 */
-  penalties: RatingPenalty[];
-  /** 始终由 penalties 在本地派生，不信任上游传值。 */
-  penalty_total: number;
+  /**
+   * v1.1 毒点扣分项（validateRatingRecord 重新钳位并与总分/等级严格对账）。
+   * v1.0 旧记录不含此键（也不补写），读取方一律按 `penalties ?? []` 处理，
+   * 保证旧记录经任意次消息传递 / 队列写回后再次校验仍幂等通过。
+   */
+  penalties?: RatingPenalty[];
+  /** 由 penalties 在本地派生；v1.0 旧记录不含此键，读取方按 `penalty_total ?? 0`。 */
+  penalty_total?: number;
   tags: string[];
   verdict: string;
   reply_sentiment: string;

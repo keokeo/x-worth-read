@@ -74,14 +74,15 @@ describe("v1.1 extension: validateRatingRecord penalties compatibility", () => {
     const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 88, grade: "S" });
     const v = validateRatingRecord(legacy);
     expect(v).not.toBeNull();
-    expect(v).toMatchObject({ penalties: [], penalty_total: 0, total_score: 88, grade: "S" });
+    expect(v).toMatchObject({ total_score: 88, grade: "S" });
+    // Legacy output carries neither key (readers default to [] / 0).
+    expect(v).not.toHaveProperty("penalties");
+    expect(v).not.toHaveProperty("penalty_total");
   });
 
   it("legacy record keeps its historical total/grade even if they differ from the breakdown sum", () => {
     const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 61, grade: "B" });
     expect(validateRatingRecord(legacy)).toMatchObject({
-      penalties: [],
-      penalty_total: 0,
       total_score: 61,
       grade: "B",
       breakdown: { content_45: 40, replies_35: 30, metrics_20: 18 },
@@ -91,7 +92,7 @@ describe("v1.1 extension: validateRatingRecord penalties compatibility", () => {
   it("consistent v1.1 record passes with derived values", () => {
     const v = validateRatingRecord(makeRating());
     expect(v).toMatchObject({ total_score: 76, grade: "A", penalty_total: -12 });
-    expect(v?.penalties.map((p) => p.points)).toEqual([-8, -4]);
+    expect(v?.penalties?.map((p) => p.points)).toEqual([-8, -4]);
   });
 
   it("consistent record without penalty_total key (penalties only) passes", () => {
@@ -194,9 +195,9 @@ describe("v1.1 extension: validateRatingRecord penalties compatibility", () => {
       ],
     });
     expect(v).toMatchObject({ total_score: 76, grade: "A", penalty_total: -12 });
-    expect(v?.penalties[0]).toMatchObject({ type: "soft_ad", points: -8, label: "很长很长很长的软" });
-    expect(v?.penalties[1].label).toBe("AI 注水");
-    expect(Array.from(v!.penalties[1].reason).length).toBeLessThanOrEqual(24);
+    expect(v?.penalties?.[0]).toMatchObject({ type: "soft_ad", points: -8, label: "很长很长很长的软" });
+    expect(v?.penalties?.[1].label).toBe("AI 注水");
+    expect(Array.from(v!.penalties![1].reason).length).toBeLessThanOrEqual(24);
   });
 
   it("returns derived (integer) breakdown values for v1.1 records", () => {
@@ -212,6 +213,25 @@ describe("v1.1 extension: validateRatingRecord penalties compatibility", () => {
     const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 88, grade: "S" });
     const legacyOnce = validateRatingRecord(legacy);
     expect(validateRatingRecord(JSON.parse(JSON.stringify(legacyOnce)))).toEqual(legacyOnce);
+  });
+
+  it("legacy v1.0 record with a historical total ≠ breakdown sum stays valid across repeated round-trips", () => {
+    // breakdown sums to 88 (S), but the historical record says 61 / B.
+    const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 61, grade: "B" });
+    const hop = (r: unknown) => JSON.parse(JSON.stringify(r)); // persistence / runtime messaging
+    const first = validateRatingRecord(hop(legacy));
+    const second = validateRatingRecord(hop(first));
+    const third = validateRatingRecord(hop(second));
+    for (const v of [first, second, third]) {
+      expect(v).toMatchObject({ total_score: 61, grade: "B" });
+      expect(v).not.toHaveProperty("penalties");
+      expect(v).not.toHaveProperty("penalty_total");
+    }
+    expect(second).toEqual(first);
+    expect(third).toEqual(first);
+    // Adding either v1.1 key to that same record still drops it into the strict branch.
+    expect(validateRatingRecord({ ...hop(first), penalties: [] })).toBeNull();
+    expect(validateRatingRecord({ ...hop(first), penalty_total: 0 })).toBeNull();
   });
 });
 

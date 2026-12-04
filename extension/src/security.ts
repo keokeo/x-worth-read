@@ -12,7 +12,6 @@ import {
   type QueueStoreState,
   type RatingBreakdown,
   type RatingGrade,
-  type RatingPenalty,
   type RatingRecord,
   type RuntimeRequest,
   type SettingsUpdatedBroadcast,
@@ -635,12 +634,13 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
   // a mismatch (forged score, or sanitizing changed/dropped points) rejects the
   // record outright rather than silently rewriting it. Text-only sanitizing
   // (label/reason truncation) keeps the score, so it passes. Legacy v1.0
-  // records (neither key) → [] / 0 with their historical total/grade untouched.
-  let penalties: RatingPenalty[] = [];
-  let penaltyTotal = 0;
+  // records (neither key) keep their historical total/grade and the output
+  // carries neither key either, so re-validating after a message hop or a queue
+  // write-back stays on this legacy path (idempotent). Readers use `?? []` / `?? 0`.
+  let penaltyFields: Pick<RatingRecord, "penalties" | "penalty_total"> = {};
   let scoredBreakdown = breakdown;
   if (Object.hasOwn(raw, "penalties") || Object.hasOwn(raw, "penalty_total")) {
-    penalties = normalizePenalties(raw.penalties);
+    const penalties = normalizePenalties(raw.penalties);
     const score = computeScore(breakdown, penalties);
     if (
       raw.total_score !== score.total_score ||
@@ -649,7 +649,7 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     ) {
       return null;
     }
-    penaltyTotal = score.penalty_total;
+    penaltyFields = { penalties, penalty_total: score.penalty_total };
     scoredBreakdown = score.breakdown;
   }
 
@@ -667,8 +667,7 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     grade: raw.grade as RatingGrade,
     total_score: raw.total_score,
     breakdown: scoredBreakdown,
-    penalties,
-    penalty_total: penaltyTotal,
+    ...penaltyFields,
     tags,
     verdict: raw.verdict,
     reply_sentiment: raw.reply_sentiment,
