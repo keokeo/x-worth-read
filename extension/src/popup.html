@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>X WorthRead · 待评级工作台</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 396px;
+      padding: 14px;
+      background: #F4F6F9;
+      color: #0F172A;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+      font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .logo {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #059669, #2563EB);
+      color: #FFF;
+      font-weight: 900;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    h1 { font-size: 14.5px; font-weight: 800; line-height: 1.2; }
+    .sub { font-size: 11px; color: #64748B; }
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: #E2E8F0;
+      padding: 3px;
+      border-radius: 10px;
+      margin-bottom: 10px;
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: #475569;
+      font-size: 12.5px;
+      font-weight: 700;
+      padding: 7px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .tab-btn.active {
+      background: #FFFFFF;
+      color: #0F172A;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .tb-btn {
+      border: 1px solid #CBD5E1;
+      background: #FFFFFF;
+      color: #334155;
+      border-radius: 8px;
+      padding: 6px 9px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background 0.15s ease;
+      white-space: nowrap;
+    }
+    .tb-btn:hover:not(:disabled) { background: #F1F5F9; }
+    .tb-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .tb-btn-primary {
+      background: #0F172A;
+      border-color: #0F172A;
+      color: #FFFFFF;
+    }
+    .tb-btn-primary:hover:not(:disabled) { background: #1E293B; }
+    .tb-btn-stop {
+      background: #DC2626;
+      border-color: #DC2626;
+      color: #FFFFFF;
+    }
+    .tb-btn-stop:hover:not(:disabled) { background: #B91C1C; }
+    .tb-btn-board {
+      margin-left: auto;
+      background: #EFF6FF;
+      border-color: #BFDBFE;
+      color: #1D4ED8;
+    }
+    .tb-btn-board:hover:not(:disabled) { background: #DBEAFE; }
+
+    .banner {
+      display: none;
+      font-size: 11.5px;
+      line-height: 1.45;
+      font-weight: 600;
+      padding: 8px 10px;
+      border-radius: 9px;
+      margin-bottom: 8px;
+      border: 1px solid transparent;
+    }
+    .banner.visible { display: block; }
+    .banner.info {
+      background: #EFF6FF;
+      border-color: #BFDBFE;
+      color: #1E40AF;
+    }
+    .banner.success {
+      background: #ECFDF5;
+      border-color: #A7F3D0;
+      color: #065F46;
+    }
+    .banner.warn {
+      background: #FFFBEB;
+      border-color: #FDE68A;
+      color: #92400E;
+    }
+    .banner.error {
+      background: #FEF2F2;
+      border-color: #FECACA;
+      color: #991B1B;
+    }
+
+    .queue-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 400px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .empty-state {
+      background: #FFFFFF;
+      border: 1.5px dashed #CBD5E1;
+      border-radius: 12px;
+      padding: 32px 16px;
+      text-align: center;
+      color: #64748B;
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.5;
+    }
+    .q-card {
+      background: #FFFFFF;
+      border: 1px solid #DDE5EE;
+      border-radius: 11px;
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .q-card.rating-now {
+      border-color: #2563EB;
+      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+    }
+    .q-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .kind-badge {
+      font-size: 10.5px;
+      font-weight: 800;
+      padding: 2px 6px;
+      border-radius: 6px;
+      flex-shrink: 0;
+    }
+    .kind-article {
+      background: #ECFDF5;
+      color: #047857;
+    }
+    .kind-long-post {
+      background: #EEF2FF;
+      color: #4338CA;
+    }
+    .grade-badge {
+      font-size: 11px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 6px;
+      color: #FFFFFF;
+      flex-shrink: 0;
+    }
+    .author {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #475569;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
+    .q-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #0F172A;
+      line-height: 1.4;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+    .q-verdict {
+      font-size: 11.8px;
+      line-height: 1.45;
+      color: #334155;
+      background: #F8FAFC;
+      border-left: 3px solid #94A3B8;
+      border-radius: 6px;
+      padding: 5px 8px;
+      word-break: break-word;
+    }
+    .q-meta {
+      font-size: 11px;
+      color: #64748B;
+      font-weight: 600;
+    }
+    .q-err {
+      font-size: 11px;
+      color: #DC2626;
+      font-weight: 600;
+    }
+    .q-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 1px;
+    }
+    .item-btn {
+      border: 1px solid #CBD5E1;
+      background: #F8FAFC;
+      color: #334155;
+      border-radius: 7px;
+      padding: 4px 9px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .item-btn:hover:not(:disabled) { background: #E2E8F0; }
+    .item-btn:disabled { opacity: 0.55; cursor: wait; }
+    .item-btn-rate {
+      background: #0F172A;
+      border-color: #0F172A;
+      color: #FFFFFF;
+    }
+    .item-btn-rate:hover:not(:disabled) { background: #1E293B; }
+    .item-btn-detail {
+      background: #EFF6FF;
+      border-color: #BFDBFE;
+      color: #1D4ED8;
+    }
+    .item-btn-detail:hover:not(:disabled) { background: #DBEAFE; }
+    .item-btn-muted {
+      margin-left: auto;
+      background: transparent;
+      border-color: transparent;
+      color: #64748B;
+    }
+    .item-btn-muted:hover:not(:disabled) {
+      background: #FEE2E2;
+      color: #B91C1C;
+    }
+
+    .card {
+      background: #FFFFFF;
+      border: 1.5px solid #DDE5EE;
+      border-radius: 12px;
+      padding: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    label.field-label {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #334155;
+      margin-bottom: 4px;
+    }
+    input[type="url"],
+    input[type="text"],
+    input[type="password"] {
+      width: 100%;
+      border: 1px solid #CBD5E1;
+      border-radius: 8px;
+      padding: 7px 9px;
+      font-size: 12.5px;
+      color: #0F172A;
+      background: #F8FAFC;
+      outline: none;
+    }
+    input[type="url"]:focus,
+    input[type="text"]:focus,
+    input[type="password"]:focus { border-color: #2563EB; background: #FFFFFF; }
+    .byok-box {
+      border: 1px solid #DCE5F2;
+      background: #F8FAFC;
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .byok-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .byok-title {
+      font-size: 12px;
+      font-weight: 800;
+      color: #0F172A;
+    }
+    .byok-badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #E2E8F0;
+      color: #475569;
+    }
+    .byok-badge.active {
+      background: #ECFDF5;
+      color: #047857;
+    }
+    .btn-clear-byok {
+      align-self: flex-start;
+      border: 1px solid #FECACA;
+      background: #FEF2F2;
+      color: #B91C1C;
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-clear-byok:hover { background: #FEE2E2; }
+    .toggle-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 9px 10px;
+      background: #F8FAFC;
+      border: 1px solid #E2E8F0;
+      border-radius: 9px;
+      cursor: pointer;
+    }
+    .toggle-row input[type="checkbox"] {
+      width: 15px;
+      height: 15px;
+      margin-top: 2px;
+      accent-color: #059669;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+    .toggle-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: #0F172A;
+    }
+    .hint {
+      font-size: 10.5px;
+      color: #64748B;
+      margin-top: 3px;
+      line-height: 1.4;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .actions button {
+      flex: 1;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-save { background: #0F172A; color: #FFFFFF; }
+    .btn-save:hover { background: #1E293B; }
+    .btn-open { background: #E2E8F0; color: #0F172A; }
+    .btn-open:hover { background: #CBD5E1; }
+    .status {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #059669;
+      min-height: 16px;
+    }
+    .footer {
+      margin-top: 10px;
+      text-align: center;
+      font-size: 11px;
+      color: #64748B;
+    }
+    .footer a { color: #2563EB; text-decoration: none; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <div class="logo">W</div>
+      <div>
+        <h1>X WorthRead</h1>
+        <div class="sub">零风控 X 长文避雷评分 · 待评工作台</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button id="tabQueue" class="tab-btn active" type="button" role="tab" aria-selected="true">
+      待评级 (0)
+    </button>
+    <button id="tabSettings" class="tab-btn" type="button" role="tab" aria-selected="false">
+      设置
+    </button>
+  </div>
+
+  <section id="panelQueue" class="panel active" role="tabpanel">
+    <div class="toolbar">
+      <button id="batchRateBtn" class="tb-btn tb-btn-primary" type="button">批量评级</button>
+      <button id="clearRatedBtn" class="tb-btn" type="button">清空已评</button>
+      <button id="clearAllBtn" class="tb-btn" type="button">全部清空</button>
+      <button id="queueBoardBtn" class="tb-btn tb-btn-board" type="button">好文榜 ↗</button>
+    </div>
+
+    <div id="queueBanner" class="banner" role="status"></div>
+    <div id="queueList" class="queue-list"></div>
+  </section>
+
+  <section id="panelSettings" class="panel" role="tabpanel">
+    <div class="card">
+      <div>
+        <label class="field-label" for="apiBaseUrl">后端 API 地址</label>
+        <input id="apiBaseUrl" type="url" placeholder="https://x-worth-read.vercel.app" />
+        <div class="hint">仅支持 https:// 正式域名或本地开发地址（http://localhost / http://127.0.0.1）</div>
+      </div>
+
+      <div>
+        <label class="field-label" for="followedTags">关注主题标签（逗号分隔，留空表示全部关注）</label>
+        <input id="followedTags" type="text" placeholder="如：AI, 独立开发, 出海, GPU" />
+      </div>
+
+      <div>
+        <label class="field-label" for="blockedTags">屏蔽主题标签（命中显示「非关注领域」）</label>
+        <input id="blockedTags" type="text" placeholder="如：币圈, 灰区教程" />
+      </div>
+
+      <label class="toggle-row" for="autoCollectFromFeed">
+        <input id="autoCollectFromFeed" type="checkbox" checked />
+        <div>
+          <div class="toggle-title">刷流自动收录长文</div>
+          <div class="hint">浏览 X 信息流时自动把长文与蓝V长帖加入本地待评级队列，绝不自动消耗 AI 评级额度</div>
+        </div>
+      </label>
+
+      <div class="byok-box">
+        <div class="byok-head">
+          <span class="byok-title">自带 API Key（BYOK，可选）</span>
+          <span id="byokModeBadge" class="byok-badge">好文榜免费额度</span>
+        </div>
+        <div class="hint">留空默认使用好文榜免费额度；填写后仅保存在本机 chrome.storage.local，绝不上传至好文榜服务器，直接从本机请求模型。</div>
+
+        <div>
+          <label class="field-label" for="byokGeminiApiKey">Gemini API Key（Google AI Studio）</label>
+          <input id="byokGeminiApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="留空默认使用好文榜免费额度" />
+        </div>
+
+        <div>
+          <label class="field-label" for="byokGeminiModel">Gemini 模型（可选）</label>
+          <input id="byokGeminiModel" type="text" autocomplete="off" spellcheck="false" placeholder="gemini-2.5-flash" />
+        </div>
+
+        <div>
+          <label class="field-label" for="byokTwitterApiIoKey">TwitterAPI.io Key（可选，留空按中性评论分降级）</label>
+          <input id="byokTwitterApiIoKey" type="password" autocomplete="off" spellcheck="false" placeholder="可选，用于本地拉取评论区去水分析" />
+        </div>
+
+        <button id="clearByokBtn" class="btn-clear-byok" type="button">清空本地 Key</button>
+      </div>
+
+      <div class="actions">
+        <button id="saveBtn" class="btn-save" type="button">保存设置</button>
+        <button id="openBoardBtn" class="btn-open" type="button">打开好文榜 ↗</button>
+      </div>
+      <div id="status" class="status"></div>
+    </div>
+  </section>
+
+  <div class="footer">
+    Powered by <a href="https://x.com/KeoKeoZ" target="_blank" rel="noopener noreferrer">@KeoKeoZ</a> · 绝不读取 X Cookie
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

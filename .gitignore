@@ -1,0 +1,52 @@
+# Secrets & environment files
+.env
+.env.*
+.envrc
+.envrc.*
+**/.envrc
+**/.envrc.*
+web/.env.local
+# Keep the redacted templates (root, web/, extension/ ...) tracked
+!.env.example
+!**/.env.example
+
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Next.js & build outputs
+.next/
+**/.next/
+out/
+dist/
+extension/dist/
+.turbo/
+*.tsbuildinfo
+**/*.tsbuildinfo
+web/tsconfig.tsbuildinfo
+
+# Local databases & runtime data (incl. WAL / SHM / journal sidecars anywhere)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+web/data/
+
+# Logs, local artifacts, packaging & OS files
+*.log
+npm-debug.log*
+.DS_Store
+coverage/
+artifacts/
+.vercel
+**/.vercel
+*.zip
+*.pem

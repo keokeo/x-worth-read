@@ -1,0 +1,968 @@
+import { buildCanonicalTweetUrl } from "./security";
+import type {
+  ExtensionSettings,
+  FeedArticleCandidate,
+  QueueItemKind,
+  VisibleDomMetrics,
+} from "./types";
+
+export const TWEET_ID_REGEX = /^\d{15,22}$/;
+const STATUS_HREF_REGEX =
+  /\/(?:[A-Za-z0-9_]{1,30}|i\/web|i)\/status(?:es)?\/(\d{15,22})(?:[/?#]|$)/i;
+const HANDLE_FROM_STATUS_HREF_REGEX =
+  /\/([A-Za-z0-9_]{1,30})\/status(?:es)?\/\d{15,22}(?:[/?#]|$)/i;
+const CONTROL_CHAR_REGEX = /[\u0000-\u001F\u007F]/g;
+const NON_CONTENT_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
+
+function parseInlineStyleProp(styleAttr: string | null, prop: string): string {
+  if (!styleAttr) return "";
+  const regex = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`, "i");
+  const match = styleAttr.match(regex);
+  return match ? match[1].replace(/!important/i, "").trim().toLowerCase() : "";
+}
+
+interface ResolvedStyle {
+  display: string;
+  visibility: string;
+  opacity: string;
+  clip: string;
+  clipPath: string;
+  overflow: string;
+  overflowX: string;
+  overflowY: string;
+  transform: string;
+  contentVisibility: string;
+  fontSize: string;
+}
+
+const STYLE_PROPS: Array<[keyof ResolvedStyle, string]> = [
+  ["display", "display"],
+  ["visibility", "visibility"],
+  ["opacity", "opacity"],
+  ["clip", "clip"],
+  ["clipPath", "clip-path"],
+  ["overflow", "overflow"],
+  ["overflowX", "overflow-x"],
+  ["overflowY", "overflow-y"],
+  ["transform", "transform"],
+  ["contentVisibility", "content-visibility"],
+  ["fontSize", "font-size"],
+];
+
+function readComputedStyle(node: Element): Partial<CSSStyleDeclaration> | null {
+  if (typeof globalThis.getComputedStyle !== "function") return null;
+  try {
+    return globalThis.getComputedStyle(node) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the effective style of a node from (in order) the computed style, the
+ * inline style object, and the raw `style` attribute, so it works in real
+ * browsers as well as in lightweight test mocks without a layout engine.
+ */
+function resolveStyle(node: Element): ResolvedStyle {
+  const computed = readComputedStyle(node) as Record<string, unknown> | null;
+  const inlineObj = (node as HTMLElement).style as unknown as
+    | Record<string, unknown>
+    | undefined;
+  const inlineAttr =
+    typeof node.getAttribute === "function" ? node.getAttribute("style") : null;
+
+  const out = {} as ResolvedStyle;
+  for (const [key, cssName] of STYLE_PROPS) {
+    const fromComputed = computed?.[key];
+    const fromInline = inlineObj?.[key];
+    const raw =
+      typeof fromComputed === "string" && fromComputed !== ""
+        ? fromComputed
+        : typeof fromInline === "string" && fromInline !== ""
+          ? fromInline
+          : parseInlineStyleProp(inlineAttr, cssName);
+    out[key] = String(raw ?? "").trim().toLowerCase();
+  }
+  return out;
+}
+
+function parseCssNumbers(raw: string): number[] {
+  return (raw.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number).filter(Number.isFinite);
+}
+
+/** `clip: rect(...)` / `clip-path` patterns used by visually-hidden (sr-only) helpers. */
+function isClippedAway(style: ResolvedStyle): boolean {
+  const clip = style.clip;
+  if (clip && clip !== "auto" && clip.startsWith("rect(")) {
+    const [top, right, bottom, left] = parseCssNumbers(clip);
+    if (
+      [top, right, bottom, left].every((n) => typeof n === "number") &&
+      (right - left <= 1 || bottom - top <= 1)
+    ) {
+      return true;
+    }
+  }
+  const clipPath = style.clipPath;
+  if (clipPath && clipPath !== "none") {
+    if (/inset\(\s*(?:50|[5-9]\d(?:\.\d+)?|100)%/.test(clipPath)) return true;
+    if (/(?:circle|ellipse)\(\s*0(?:px|%)?[\s)]/.test(clipPath)) return true;
+    if (/polygon\(\s*(?:0(?:px|%)?\s+0(?:px|%)?\s*,?\s*)+\)/.test(clipPath)) return true;
+  }
+  return false;
+}
+
+/** `transform: scale(0)` style collapses (computed as matrix(0, 0, 0, 0, x, y)). */
+function isTransformCollapsed(transform: string): boolean {
+  if (!transform || transform === "none") return false;
+  const matrix = transform.match(/^matrix\(([^)]*)\)$/);
+  if (matrix) {
+    const [a, b, c, d] = parseCssNumbers(matrix[1]);
+    return (a === 0 && b === 0) || (c === 0 && d === 0);
+  }
+  return /scale[xy]?\(\s*0(?:\.0+)?\s*[,)]/.test(transform);
+}
+
+function isSingleElementHidden(node: Element): boolean {
+  const tag = (node.tagName || "").toUpperCase();
+  if (NON_CONTENT_TAGS.has(tag)) return true;
+
+  if (
+    (typeof node.hasAttribute === "function" && node.hasAttribute("hidden")) ||
+    (typeof node.getAttribute === "function" && node.getAttribute("hidden") !== null) ||
+    (node as HTMLElement).hidden === true
+  ) {
+    return true;
+  }
+
+  const ariaHidden =
+    typeof node.getAttribute === "function"
+      ? node.getAttribute("aria-hidden")
+      : null;
+  if (
+    typeof ariaHidden === "string" &&
+    ariaHidden.trim().toLowerCase() === "true"
+  ) {
+    return true;
+  }
+
+  const style = resolveStyle(node);
+  if (style.display === "none") return true;
+  if (style.visibility === "hidden" || style.visibility === "collapse") return true;
+  if (style.contentVisibility === "hidden") return true;
+
+  if (style.opacity !== "") {
+    const opacityNum = Number.parseFloat(style.opacity);
+    if (Number.isFinite(opacityNum) && opacityNum <= 0) return true;
+  }
+
+  if (style.fontSize !== "") {
+    const fontSize = Number.parseFloat(style.fontSize);
+    if (Number.isFinite(fontSize) && fontSize <= 0) return true;
+  }
+
+  if (isClippedAway(style)) return true;
+  if (isTransformCollapsed(style.transform)) return true;
+
+  return false;
+}
+
+function isHiddenWithin(el: Element, boundary?: Element | null): boolean {
+  let cur: Element | null = el;
+  const docEl =
+    typeof document !== "undefined" ? document.documentElement ?? null : null;
+
+  while (cur) {
+    if (isSingleElementHidden(cur)) return true;
+    if (boundary && cur === boundary) break;
+    if (docEl && cur === docEl) break;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+interface Box {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+function readViewport(): { width: number; height: number } | null {
+  const win =
+    typeof window !== "undefined"
+      ? window
+      : (globalThis as unknown as { innerWidth?: number; innerHeight?: number });
+  const width = typeof win?.innerWidth === "number" ? win.innerWidth : 0;
+  const height = typeof win?.innerHeight === "number" ? win.innerHeight : 0;
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+function readRect(target: { getBoundingClientRect?: () => unknown } | null | undefined):
+  | (Box & { width: number; height: number })
+  | null {
+  if (!target || typeof target.getBoundingClientRect !== "function") return null;
+  let rect: Record<string, unknown> | null = null;
+  try {
+    rect = target.getBoundingClientRect() as Record<string, unknown> | null;
+  } catch {
+    return null;
+  }
+  if (!rect) return null;
+  const top = Number(rect.top);
+  const bottom = Number(rect.bottom);
+  const left = Number(rect.left);
+  const right = Number(rect.right);
+  const width = rect.width !== undefined ? Number(rect.width) : right - left;
+  const height = rect.height !== undefined ? Number(rect.height) : bottom - top;
+  if (![top, bottom, left, right, width, height].every(Number.isFinite)) return null;
+  return { top, bottom, left, right, width, height };
+}
+
+/**
+ * Layout is only trusted when a real viewport exists and the document itself has
+ * a non-empty box (jsdom-like environments report all-zero rects everywhere).
+ * Test mocks without `document.documentElement` are treated as measurable, but
+ * an individual node is still only judged when it exposes a valid rect.
+ */
+function getMeasurableViewport(): Box | null {
+  const viewport = readViewport();
+  if (!viewport) return null;
+  const docEl =
+    typeof document !== "undefined" ? (document.documentElement ?? null) : null;
+  if (docEl) {
+    const docRect = readRect(docEl);
+    if (docRect && docRect.width <= 0 && docRect.height <= 0) return null;
+  }
+  return { top: 0, left: 0, bottom: viewport.height, right: viewport.width };
+}
+
+function intersectBoxes(a: Box, b: Box): Box | null {
+  const box = {
+    top: Math.max(a.top, b.top),
+    bottom: Math.min(a.bottom, b.bottom),
+    left: Math.max(a.left, b.left),
+    right: Math.min(a.right, b.right),
+  };
+  return box.bottom > box.top && box.right > box.left ? box : null;
+}
+
+function clipsOverflow(style: ResolvedStyle): boolean {
+  return [style.overflow, style.overflowX, style.overflowY].some(
+    (v) => v === "hidden" || v === "clip" || v === "auto" || v === "scroll"
+  );
+}
+
+function isRootLayoutElement(el: Element): boolean {
+  const tag = (el.tagName || "").toUpperCase();
+  return tag === "HTML" || tag === "BODY";
+}
+
+/**
+ * Geometry verdict for a single element against the current visible clip box
+ * (viewport ∩ every overflow-clipping ancestor). Returns:
+ * - `null`    → no reliable measurement (mock DOM / display: contents): not judged;
+ * - `false`   → zero-size, 1px sr-only box, or entirely outside the clip box;
+ * - `Box`     → the element's visible region (to clip its descendants).
+ */
+function measureVisibleRegion(
+  el: Element,
+  clipBox: Box,
+  style: ResolvedStyle = resolveStyle(el)
+): Box | false | null {
+  if (style.display === "contents") return null;
+  const rect = readRect(el as unknown as { getBoundingClientRect?: () => unknown });
+  if (!rect) return null;
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  if ((rect.width <= 1 || rect.height <= 1) && clipsOverflow(style)) return false;
+  return intersectBoxes(rect, clipBox) ?? false;
+}
+
+/**
+ * Visible clip box for content inside `el`: viewport intersected with every
+ * ancestor (and `el` itself) whose overflow clips its children.
+ */
+function computeClipBoxFor(el: Element, viewport: Box, includeSelf: boolean): Box | null {
+  let clip: Box | null = viewport;
+  let cur: Element | null = includeSelf ? el : el.parentElement;
+  while (cur && clip) {
+    if (isRootLayoutElement(cur)) break;
+    const style = resolveStyle(cur);
+    if (clipsOverflow(style) && style.display !== "contents") {
+      const rect = readRect(cur as unknown as { getBoundingClientRect?: () => unknown });
+      if (rect) {
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        clip = intersectBoxes(clip, rect);
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return clip;
+}
+
+/**
+ * True when the element is actually rendered and visible to the user right now:
+ * neither it nor any ancestor is hidden (hidden / aria-hidden / display:none /
+ * visibility:hidden|collapse / opacity:0 / clip / clip-path / scale(0) / font-size:0),
+ * and — whenever a real layout measurement is available — it has a non-empty box
+ * that intersects the viewport and every overflow-clipping ancestor.
+ */
+export function isNodeActuallyVisible(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  if (el.isConnected === false) return false;
+  if (isHiddenWithin(el)) return false;
+  const viewport = getMeasurableViewport();
+  if (!viewport) return true;
+  const clip = computeClipBoxFor(el, viewport, false);
+  if (!clip) return false;
+  return measureVisibleRegion(el, clip) !== false;
+}
+
+/**
+ * Checks whether an Element is actually visible (neither itself nor any ancestor
+ * up to document.documentElement is hidden) and intersects the current viewport
+ * with positive bounding box dimensions. Strict: requires a real viewport and a
+ * real bounding box (used to gate whole feed cards).
+ */
+export function isElementVisibleInViewport(el: Element): boolean {
+  if (!el) return false;
+  if (el.isConnected === false) return false;
+  if (isHiddenWithin(el)) return false;
+
+  const viewport = readViewport();
+  if (!viewport) return false;
+
+  const rect = readRect(el as unknown as { getBoundingClientRect?: () => unknown });
+  if (!rect) return false;
+  if (!(rect.width > 0 && rect.height > 0)) return false;
+
+  const clip = computeClipBoxFor(el, {
+    top: 0,
+    left: 0,
+    bottom: viewport.height,
+    right: viewport.width,
+  }, false);
+  if (!clip) return false;
+  return intersectBoxes(rect, clip) !== null;
+}
+
+interface TextRangeLike {
+  selectNodeContents(node: Node): void;
+  getClientRects?: () => ArrayLike<unknown>;
+  getBoundingClientRect?: () => unknown;
+  detach?: () => void;
+}
+
+/** Sub-pixel tolerance when checking that a line box lies inside the clip box. */
+const TEXT_CONTAIN_EPSILON_PX = 1;
+
+function boxContainedIn(inner: Box, outer: Box): boolean {
+  return (
+    inner.top >= outer.top - TEXT_CONTAIN_EPSILON_PX &&
+    inner.bottom <= outer.bottom + TEXT_CONTAIN_EPSILON_PX &&
+    inner.left >= outer.left - TEXT_CONTAIN_EPSILON_PX &&
+    inner.right <= outer.right + TEXT_CONTAIN_EPSILON_PX
+  );
+}
+
+/**
+ * Text-node level visibility, measured on the text's own line boxes via a DOM
+ * Range. We cannot reliably trim a text node character-by-character, so a text
+ * node is collected only when it is FULLY visible: every non-zero line box (and
+ * the overall bounding box, when measurable) must lie inside the current
+ * viewport ∩ overflow-clip box. A partially visible text node (some lines on
+ * screen, others scrolled off or clipped) is conservatively skipped so that
+ * off-screen / clipped lines never reach the summary.
+ * Unmeasurable (no layout, e.g. mock/jsdom) → not judged.
+ */
+function isTextNodeVisible(node: Node, clipBox: Box | null): boolean {
+  if (!clipBox) return true;
+  const text = node.textContent || "";
+  if (text.trim().length === 0) return true;
+  const doc = typeof document !== "undefined" ? document : null;
+  const createRange = (doc as { createRange?: () => TextRangeLike } | null)?.createRange;
+  if (typeof createRange !== "function") return true;
+  let range: TextRangeLike;
+  try {
+    range = createRange.call(doc);
+    range.selectNodeContents(node);
+  } catch {
+    return true;
+  }
+  try {
+    const rawRects =
+      typeof range.getClientRects === "function" ? Array.from(range.getClientRects()) : [];
+    const lineBoxes = rawRects
+      .map((r) => readRect({ getBoundingClientRect: () => r }))
+      .filter((b): b is Box & { width: number; height: number } => !!b && b.width > 0 && b.height > 0);
+    const bounding = readRect(range as { getBoundingClientRect?: () => unknown });
+    const boundingNonEmpty = !!bounding && bounding.width > 0 && bounding.height > 0;
+
+    if (lineBoxes.length === 0) {
+      if (rawRects.length > 0) return false; // laid out but zero-size lines → not visible
+      if (!bounding) return true; // no layout information at all → not judged
+      return boundingNonEmpty && boxContainedIn(bounding, clipBox);
+    }
+    // Every non-zero line box must be fully inside the visible clip box.
+    if (!lineBoxes.every((b) => boxContainedIn(b, clipBox))) return false;
+    // The overall bounding box (if measurable) must also be inside it.
+    if (boundingNonEmpty && !boxContainedIn(bounding!, clipBox)) return false;
+    return true;
+  } finally {
+    range.detach?.();
+  }
+}
+
+/**
+ * Extracts visible text from a DOM subtree. Every element AND every text node
+ * actually used is checked: hidden nodes (`hidden`, `aria-hidden="true"`,
+ * `display: none`, `visibility: hidden/collapse`, `opacity: 0`, clip / clip-path
+ * sr-only patterns, `scale(0)`, `font-size: 0`), non-content elements
+ * (`script`, `style`, `noscript`, `template`) and — when real layout is
+ * available — zero-size boxes and anything outside the viewport / overflow
+ * clipping ancestors are skipped. The root's ancestors are checked too.
+ */
+export function extractVisibleText(root: Element | null | undefined): string {
+  if (!root) return "";
+  if (isHiddenWithin(root)) return "";
+
+  const viewport = getMeasurableViewport();
+  let rootClip: Box | null = null;
+  if (viewport) {
+    const ancestorClip = computeClipBoxFor(root, viewport, false);
+    if (!ancestorClip) return "";
+    const region = measureVisibleRegion(root, ancestorClip);
+    if (region === false) return "";
+    rootClip = region === null ? ancestorClip : clipForChildren(root, region, ancestorClip);
+  }
+
+  const walkNode = (node: Node, clip: Box | null): string => {
+    if (node.nodeType === 3) {
+      return isTextNodeVisible(node, clip) ? node.textContent || "" : "";
+    }
+
+    if (node.nodeType === 1 || node.nodeType === undefined) {
+      const el = node as Element;
+      if (isSingleElementHidden(el)) {
+        return "";
+      }
+
+      let childClip = clip;
+      if (clip) {
+        const style = resolveStyle(el);
+        const region = measureVisibleRegion(el, clip, style);
+        if (region === false) return "";
+        if (region !== null) childClip = clipForChildren(el, region, clip, style);
+      }
+
+      if (el.childNodes && el.childNodes.length > 0) {
+        let out = "";
+        for (const child of Array.from(el.childNodes)) {
+          out += walkNode(child, childClip);
+        }
+        return out;
+      }
+
+      const mockEl = el as unknown as {
+        children?: Element[];
+        _ownText?: string;
+        _text?: string;
+      };
+      if (Array.isArray(mockEl.children) && mockEl.children.length > 0) {
+        const own =
+          typeof mockEl._ownText === "string"
+            ? mockEl._ownText
+            : typeof mockEl._text === "string"
+              ? mockEl._text
+              : "";
+        return own + mockEl.children.map((child) => walkNode(child, childClip)).join("");
+      }
+
+      return el.textContent || "";
+    }
+
+    return "";
+  };
+
+  return walkNode(root, rootClip);
+}
+
+function clipForChildren(
+  el: Element,
+  region: Box,
+  parentClip: Box,
+  style: ResolvedStyle = resolveStyle(el)
+): Box {
+  // Overflow-clipping containers restrict their descendants to their own box;
+  // otherwise descendants may overflow, so keep the parent clip.
+  return clipsOverflow(style) ? region : parentClip;
+}
+
+const ARTICLE_SELECTORS = [
+  '[data-testid="article-cover"]',
+  '[data-testid="twitterArticleReadView"]',
+  '[data-testid="twitterArticleRichTextView"]',
+  '[data-testid="twitter-article-title"]',
+  '[data-testid="article-title"]',
+  'a[href*="/i/article"]',
+  'a[href*="/article/"]',
+  '[data-testid="card.wrapper"] [data-testid="article-title"]',
+].join(", ");
+
+const ARTICLE_TITLE_SELECTORS = [
+  '[data-testid="twitter-article-title"]',
+  '[data-testid="card.wrapper"] [data-testid="article-title"]',
+  '[data-testid="article-title"]',
+  '[data-testid="twitterArticleReadView"] h1',
+];
+
+/**
+ * Strictly extracts a 15-22 digit tweet ID from an href string.
+ * Never makes any network calls or reads cookies.
+ */
+export function extractTweetIdFromHref(href: string | null | undefined): string | null {
+  if (!href) return null;
+  const match = href.match(STATUS_HREF_REGEX);
+  if (!match) return null;
+  return TWEET_ID_REGEX.test(match[1]) ? match[1] : null;
+}
+
+function extractHandleFromStatusHref(href: string | null | undefined): string {
+  if (!href) return "";
+  const match = href.match(HANDLE_FROM_STATUS_HREF_REGEX);
+  if (!match) return "";
+  const handle = match[1];
+  if (handle.toLowerCase() === "i") return "";
+  return handle.slice(0, 40);
+}
+
+/**
+ * Parses compact engagement numbers rendered on X cards (e.g. "1.5K", "2.1万", "703").
+ */
+export function parseCompactCount(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/,/g, "");
+  const match = cleaned.match(
+    /(\d+(?:\.\d+)?)\s*(?:([KkMmWw])(?![A-Za-z])|([万千]))?/
+  );
+  if (!match) return null;
+
+  const base = Number(match[1]);
+  if (!Number.isFinite(base)) return null;
+
+  const unit = (match[2] || match[3] || "").toLowerCase();
+  if (unit === "k" || unit === "千") return Math.round(base * 1_000);
+  if (unit === "w" || unit === "万") return Math.round(base * 10_000);
+  if (unit === "m") return Math.round(base * 1_000_000);
+  return Math.round(base);
+}
+
+export function formatCompactCount(n: number | null | undefined): string {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "";
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+/**
+ * Pure local pre-screen hint derived solely from visible DOM metrics.
+ */
+export function computeLocalPreScreenHint(metrics: VisibleDomMetrics): string | null {
+  if (
+    metrics.bookmarkToLikeRatio !== null &&
+    metrics.likes !== null &&
+    metrics.likes >= 20
+  ) {
+    if (metrics.bookmarkToLikeRatio >= 1.6) {
+      return `高藏赞比 ${metrics.bookmarkToLikeRatio.toFixed(1)}x`;
+    }
+    if (metrics.bookmarkToLikeRatio >= 1.0) {
+      return `藏/赞 ${metrics.bookmarkToLikeRatio.toFixed(1)}x`;
+    }
+  }
+  return null;
+}
+
+export interface TagMatchStatus {
+  blockedMatched: string[];
+  followedMatched: string[];
+  outOfInterest: boolean;
+  label: string | null;
+}
+
+export function evaluateLocalTagFilter(
+  articleTags: string[],
+  settings: Pick<ExtensionSettings, "followedTags" | "blockedTags">
+): TagMatchStatus {
+  const normArticle = articleTags.map((t) => t.trim().toLowerCase()).filter(Boolean);
+  const blockedList = settings.blockedTags.map((t) => t.trim().toLowerCase()).filter(Boolean);
+  const followedList = settings.followedTags.map((t) => t.trim().toLowerCase()).filter(Boolean);
+
+  const blockedMatched = blockedList.filter((blocked) =>
+    normArticle.some((t) => t.includes(blocked) || blocked.includes(t))
+  );
+
+  const followedMatched = followedList.filter((followed) =>
+    normArticle.some((t) => t.includes(followed) || followed.includes(t))
+  );
+
+  if (blockedMatched.length > 0) {
+    return {
+      blockedMatched,
+      followedMatched,
+      outOfInterest: true,
+      label: "非关注领域（已屏蔽）",
+    };
+  }
+
+  if (followedList.length > 0 && followedMatched.length === 0) {
+    return {
+      blockedMatched: [],
+      followedMatched: [],
+      outOfInterest: true,
+      label: "非关注领域",
+    };
+  }
+
+  return {
+    blockedMatched: [],
+    followedMatched,
+    outOfInterest: false,
+    label: null,
+  };
+}
+
+export function parseTagListInput(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[,，、\n]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+        .slice(0, 30)
+    )
+  );
+}
+
+function normalizeCollapsedText(raw: string | null | undefined, maxLen: number): string {
+  if (!raw) return "";
+  const collapsed = raw
+    .replace(CONTROL_CHAR_REGEX, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function isInsideAncestorMatch(
+  node: Element,
+  root: Element,
+  predicate: (ancestor: Element) => boolean
+): boolean {
+  let cur: Element | null = node.parentElement;
+  while (cur && cur !== root) {
+    if (predicate(cur)) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isQuotedContainer(el: Element): boolean {
+  const tag = (el.tagName || "").toUpperCase();
+  if (tag === "ARTICLE") return true;
+  const testId = el.getAttribute("data-testid") || "";
+  if (testId === "quoteTweet" || testId === "quotedTweet") return true;
+  if (el.getAttribute("role") === "link" && tag !== "A") return true;
+  return false;
+}
+
+function isInsideTweetText(el: Element): boolean {
+  return (el.getAttribute("data-testid") || "") === "tweetText";
+}
+
+function findAncestorStatusLink(
+  node: Element,
+  articleRoot: Element
+): { tweetId: string; href: string; link: Element } | null {
+  let cur: Element | null = node.parentElement;
+  while (cur && cur !== articleRoot) {
+    if ((cur.tagName || "").toUpperCase() === "A") {
+      const href = cur.getAttribute("href");
+      const id = extractTweetIdFromHref(href);
+      if (id && href) {
+        return { tweetId: id, href, link: cur };
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+/**
+ * Extracts the primary tweetId for an X <article> node.
+ * Priority 1: <time> element inside the article whose ancestor is a[href*="/status/"]
+ *             (preferring non-quoted <time> so quoted tweets & body links never hijack).
+ * Priority 2: Fallback scanning a[href*="/status/"], skipping quoted tweets and body tweetText links first.
+ *
+ * Privacy: only the <time> element and status link actually rendered on screen
+ * are used — a hidden (hidden / aria-hidden / display:none / visibility / opacity /
+ * clipped / zero-size) or off-viewport <time> or <a> is NEVER taken as the ID, so
+ * a hidden status link can never be queued or sent to the cache lookup.
+ */
+export function extractPrimaryTweetId(article: Element): {
+  tweetId: string | null;
+  statusHref: string | null;
+} {
+  // 1. Prioritize <time> elements with an ancestor a[href*="/status/"]
+  const timeNodes = Array.from(article.querySelectorAll("time"));
+  let fallbackTimeMatch: { tweetId: string; href: string } | null = null;
+  for (const timeEl of timeNodes) {
+    if (!isNodeActuallyVisible(timeEl)) continue;
+    const match = findAncestorStatusLink(timeEl, article);
+    if (!match) continue;
+    if (!isNodeActuallyVisible(match.link)) continue;
+    const inQuote = isInsideAncestorMatch(timeEl, article, isQuotedContainer);
+    if (!inQuote) {
+      return { tweetId: match.tweetId, statusHref: match.href };
+    }
+    if (!fallbackTimeMatch) {
+      fallbackTimeMatch = match;
+    }
+  }
+  if (fallbackTimeMatch) {
+    return {
+      tweetId: fallbackTimeMatch.tweetId,
+      statusHref: fallbackTimeMatch.href,
+    };
+  }
+
+  // 2. Fallback when no <time> status link exists: scan a[href*="/status/"]
+  const links = Array.from(article.querySelectorAll('a[href*="/status/"]'));
+  let nonQuoteFallback: { tweetId: string; href: string } | null = null;
+  let anyFallback: { tweetId: string; href: string } | null = null;
+
+  for (const link of links) {
+    const href = link.getAttribute("href");
+    const id = extractTweetIdFromHref(href);
+    if (!id || !href) continue;
+    if (!isNodeActuallyVisible(link) || !hasVisibleRenderedContent(link)) continue;
+
+    const inQuote = isInsideAncestorMatch(link, article, isQuotedContainer);
+    const inBodyText = isInsideAncestorMatch(link, article, isInsideTweetText);
+
+    if (!inQuote && !inBodyText) {
+      return { tweetId: id, statusHref: href };
+    }
+    if (!inQuote && !nonQuoteFallback) {
+      nonQuoteFallback = { tweetId: id, href };
+    }
+    if (!anyFallback) {
+      anyFallback = { tweetId: id, href };
+    }
+  }
+
+  const chosen = nonQuoteFallback ?? anyFallback;
+  return chosen
+    ? { tweetId: chosen.tweetId, statusHref: chosen.href }
+    : { tweetId: null, statusHref: null };
+}
+
+const VISUAL_CONTENT_SELECTOR = "img, svg, time, video, picture, canvas";
+
+/**
+ * A link only counts as "seen" when something inside it is actually rendered:
+ * visible text, or a visible media / <time> element. An anchor whose only
+ * content is hidden (e.g. a hidden <time>) is ignored even if its own box exists.
+ */
+function hasVisibleRenderedContent(link: Element): boolean {
+  if (extractVisibleText(link).trim().length > 0) return true;
+  const media =
+    typeof link.querySelectorAll === "function"
+      ? Array.from(link.querySelectorAll(VISUAL_CONTENT_SELECTOR))
+      : [];
+  return media.some((m) => isNodeActuallyVisible(m));
+}
+
+function findPrimaryElement(article: Element, selector: string): Element | null {
+  const matches = Array.from(article.querySelectorAll(selector)).filter((el) =>
+    isNodeActuallyVisible(el)
+  );
+  if (matches.length === 0) return null;
+  const nonQuoted = matches.find(
+    (el) => !isInsideAncestorMatch(el, article, isQuotedContainer)
+  );
+  return nonQuoted ?? matches[0];
+}
+
+/**
+ * Detects whether an X <article> DOM node represents an X Article or Blue-V long post.
+ * Purely inspects already-rendered visible DOM elements.
+ */
+export function detectLongFormArticleNode(article: Element): {
+  isCandidate: boolean;
+  kind: QueueItemKind | null;
+  tweetId: string | null;
+} {
+  const { tweetId } = extractPrimaryTweetId(article);
+
+  if (!tweetId) {
+    return { isCandidate: false, kind: null, tweetId: null };
+  }
+
+  // 1. X Article markers (cover, read view, rich text view, article card, article link)
+  const hasArticleDom = Array.from(article.querySelectorAll(ARTICLE_SELECTORS)).some(
+    (el) => isNodeActuallyVisible(el)
+  );
+  if (hasArticleDom) {
+    return { isCandidate: true, kind: "article", tweetId };
+  }
+
+  // 2. Blue-V long post with "Show more" / "显示更多" button
+  const hasShowMoreLink = Array.from(
+    article.querySelectorAll('[data-testid="tweet-text-show-more-link"]')
+  ).some((el) => isNodeActuallyVisible(el));
+  if (hasShowMoreLink) {
+    return { isCandidate: true, kind: "long_post", tweetId };
+  }
+
+  const textControls = Array.from(article.querySelectorAll("span, a, button"));
+  const hasShowMoreText = textControls.some((el) => {
+    if (!isNodeActuallyVisible(el)) return false;
+    const txt = extractVisibleText(el).trim();
+    return txt === "Show more" || txt === "显示更多";
+  });
+  if (hasShowMoreText) {
+    return { isCandidate: true, kind: "long_post", tweetId };
+  }
+
+  // 3. Expanded long post (>= 280 chars in primary visible tweetText)
+  const tweetTextEl = findPrimaryElement(article, '[data-testid="tweetText"]');
+  const tweetTextLen = extractVisibleText(tweetTextEl).trim().length;
+  if (tweetTextLen >= 280) {
+    return { isCandidate: true, kind: "long_post", tweetId };
+  }
+
+  return { isCandidate: false, kind: null, tweetId };
+}
+
+/**
+ * Pure local DOM metadata extraction for a detected long-form feed article/post.
+ * Zero network calls, zero cookie reads, and ALWAYS constructs canonical x.com URL from tweetId.
+ */
+export function extractFeedArticleMeta(
+  article: Element,
+  preDetected?: {
+    isCandidate: boolean;
+    kind: QueueItemKind | null;
+    tweetId: string | null;
+  }
+): FeedArticleCandidate | null {
+  const detected = preDetected ?? detectLongFormArticleNode(article);
+  if (!detected.isCandidate || !detected.tweetId || !detected.kind) {
+    return null;
+  }
+
+  const canonicalUrl = buildCanonicalTweetUrl(detected.tweetId);
+  if (!canonicalUrl) return null;
+
+  const { statusHref } = extractPrimaryTweetId(article);
+
+  // Extract authorName & authorHandle from User-Name block (prefer non-quoted, visible)
+  let authorName = "";
+  let authorHandle = "";
+  const userNameEl =
+    findPrimaryElement(article, '[data-testid="User-Name"]') ??
+    findPrimaryElement(article, '[data-testid="User-Names"]');
+
+  if (userNameEl) {
+    const pieces = Array.from(userNameEl.querySelectorAll("span, a"));
+    for (const piece of pieces) {
+      if (!isNodeActuallyVisible(piece)) continue;
+      const text = extractVisibleText(piece).replace(CONTROL_CHAR_REGEX, " ").trim();
+      if (!text || text === "·") continue;
+      if (/^@[A-Za-z0-9_]{1,30}$/.test(text)) {
+        if (!authorHandle) {
+          authorHandle = text.slice(1);
+        }
+        continue;
+      }
+      if (!authorName && !text.startsWith("@")) {
+        authorName = normalizeCollapsedText(text, 80);
+      }
+    }
+  }
+
+  if (!authorHandle) {
+    authorHandle = extractHandleFromStatusHref(statusHref);
+  }
+  if (!authorName) {
+    authorName = authorHandle ? `@${authorHandle}` : "X 用户";
+  }
+
+  // Extract titleOrExcerpt: prioritize visible X Article title, fallback to first ~90 chars of visible tweetText
+  let titleOrExcerpt = "";
+  for (const selector of ARTICLE_TITLE_SELECTORS) {
+    const titleEls = Array.from(article.querySelectorAll(selector));
+    for (const titleEl of titleEls) {
+      if (!isNodeActuallyVisible(titleEl)) continue;
+      const candidateTitle = normalizeCollapsedText(extractVisibleText(titleEl), 140);
+      if (candidateTitle) {
+        titleOrExcerpt = candidateTitle;
+        break;
+      }
+    }
+    if (titleOrExcerpt) break;
+  }
+
+  if (!titleOrExcerpt) {
+    const tweetTextEl = findPrimaryElement(article, '[data-testid="tweetText"]');
+    const excerpt = normalizeCollapsedText(extractVisibleText(tweetTextEl), 90);
+    if (excerpt) {
+      titleOrExcerpt = excerpt;
+    }
+  }
+
+  if (!titleOrExcerpt) {
+    titleOrExcerpt = detected.kind === "article" ? "X 长文" : "X 长帖";
+  }
+
+  const metrics = readVisibleDomMetrics(article);
+
+  return {
+    tweetId: detected.tweetId,
+    kind: detected.kind,
+    authorName,
+    authorHandle,
+    titleOrExcerpt,
+    likes: metrics.likes,
+    bookmarks: metrics.bookmarks,
+    url: canonicalUrl,
+  };
+}
+
+export function readVisibleDomMetrics(article: Element): VisibleDomMetrics {
+  const readTestIdCount = (testIds: string[]): number | null => {
+    for (const tid of testIds) {
+      const btns = Array.from(article.querySelectorAll(`[data-testid="${tid}"]`));
+      for (const btn of btns) {
+        if (!isNodeActuallyVisible(btn)) continue;
+        const aria = btn.getAttribute("aria-label") || "";
+        const fromText = parseCompactCount(extractVisibleText(btn));
+        if (fromText !== null) return fromText;
+        const fromAria = parseCompactCount(aria);
+        if (fromAria !== null) return fromAria;
+      }
+    }
+    return null;
+  };
+
+  const likes = readTestIdCount(["like", "unlike"]);
+  const bookmarks = readTestIdCount(["bookmark", "removeBookmark"]);
+  const replies = readTestIdCount(["reply"]);
+
+  const bookmarkToLikeRatio =
+    likes && likes > 0 && bookmarks !== null
+      ? Math.round((bookmarks / likes) * 100) / 100
+      : null;
+
+  return { likes, bookmarks, replies, bookmarkToLikeRatio };
+}
