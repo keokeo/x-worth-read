@@ -12,11 +12,12 @@ import {
   type QueueStoreState,
   type RatingBreakdown,
   type RatingGrade,
+  type RatingPenalty,
   type RatingRecord,
   type RuntimeRequest,
   type SettingsUpdatedBroadcast,
 } from "./types";
-import { computePenaltyTotal, normalizePenalties } from "../../web/src/shared/scoring";
+import { computeScore, normalizePenalties } from "../../web/src/shared/scoring";
 
 const TWEET_ID_REGEX = /^\d{15,22}$/;
 const GEMINI_MODEL_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -629,9 +630,28 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     return null;
   }
 
-  // Optional v1.1 field: re-clamped locally with the shared deterministic rules
-  // (never trusts upstream penalty_total). Legacy records → [] / 0.
-  const penalties = normalizePenalties(raw.penalties);
+  // v1.1 records (either key present): penalties are re-clamped with the shared
+  // rules and total/grade/penalty_total must equal computeScore's derivation —
+  // a mismatch (forged score, or sanitizing changed/dropped points) rejects the
+  // record outright rather than silently rewriting it. Text-only sanitizing
+  // (label/reason truncation) keeps the score, so it passes. Legacy v1.0
+  // records (neither key) → [] / 0 with their historical total/grade untouched.
+  let penalties: RatingPenalty[] = [];
+  let penaltyTotal = 0;
+  let scoredBreakdown = breakdown;
+  if (Object.hasOwn(raw, "penalties") || Object.hasOwn(raw, "penalty_total")) {
+    penalties = normalizePenalties(raw.penalties);
+    const score = computeScore(breakdown, penalties);
+    if (
+      raw.total_score !== score.total_score ||
+      raw.grade !== score.grade ||
+      (Object.hasOwn(raw, "penalty_total") && raw.penalty_total !== score.penalty_total)
+    ) {
+      return null;
+    }
+    penaltyTotal = score.penalty_total;
+    scoredBreakdown = score.breakdown;
+  }
 
   return {
     tweet_id: raw.tweet_id,
@@ -646,9 +666,9 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     metrics,
     grade: raw.grade as RatingGrade,
     total_score: raw.total_score,
-    breakdown,
+    breakdown: scoredBreakdown,
     penalties,
-    penalty_total: computePenaltyTotal(penalties),
+    penalty_total: penaltyTotal,
     tags,
     verdict: raw.verdict,
     reply_sentiment: raw.reply_sentiment,

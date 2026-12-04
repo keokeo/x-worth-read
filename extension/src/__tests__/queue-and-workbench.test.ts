@@ -503,8 +503,16 @@ describe("Queue storage, deduplication, caps, dismissedIds, and Action Badge", (
       status: 200,
       json: async () => ({
         ratings: {
-          [idA]: makeRating(idA, { grade: "A", total_score: 82 }),
-          [idB]: makeRating(idB, { grade: "S", total_score: 94 }),
+          [idA]: makeRating(idA, {
+            grade: "A",
+            total_score: 82,
+            breakdown: { content_45: 38, replies_35: 27, metrics_20: 17 },
+          }),
+          [idB]: makeRating(idB, {
+            grade: "S",
+            total_score: 94,
+            breakdown: { content_45: 45, replies_35: 30, metrics_20: 19 },
+          }),
         },
       }),
     }));

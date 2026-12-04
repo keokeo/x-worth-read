@@ -77,21 +77,141 @@ describe("v1.1 extension: validateRatingRecord penalties compatibility", () => {
     expect(v).toMatchObject({ penalties: [], penalty_total: 0, total_score: 88, grade: "S" });
   });
 
-  it("re-clamps upstream penalties and derives penalty_total locally", () => {
+  it("legacy record keeps its historical total/grade even if they differ from the breakdown sum", () => {
+    const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 61, grade: "B" });
+    expect(validateRatingRecord(legacy)).toMatchObject({
+      penalties: [],
+      penalty_total: 0,
+      total_score: 61,
+      grade: "B",
+      breakdown: { content_45: 40, replies_35: 30, metrics_20: 18 },
+    });
+  });
+
+  it("consistent v1.1 record passes with derived values", () => {
+    const v = validateRatingRecord(makeRating());
+    expect(v).toMatchObject({ total_score: 76, grade: "A", penalty_total: -12 });
+    expect(v?.penalties.map((p) => p.points)).toEqual([-8, -4]);
+  });
+
+  it("consistent record without penalty_total key (penalties only) passes", () => {
+    const { penalty_total: _t, ...rest } = makeRating();
+    expect(validateRatingRecord(rest)).toMatchObject({ total_score: 76, grade: "A", penalty_total: -12 });
+  });
+
+  it("consistent record with only penalty_total key (no penalties) is treated as v1.1 with []", () => {
+    const { penalties: _p, ...rest } = makeRating({ penalty_total: 0, total_score: 88, grade: "S" });
+    expect(validateRatingRecord(rest)).toMatchObject({ penalties: [], penalty_total: 0, total_score: 88 });
+    const { penalties: _q, ...forged } = makeRating();
+    expect(validateRatingRecord(forged)).toBeNull(); // 76/A/-12 but no penalties to justify it
+  });
+
+  it("rejects a wrong total_score", () => {
+    expect(validateRatingRecord(makeRating({ total_score: 88 }))).toBeNull();
+    expect(validateRatingRecord(makeRating({ total_score: 77 }))).toBeNull();
+  });
+
+  it("rejects a wrong grade", () => {
+    expect(validateRatingRecord(makeRating({ grade: "S" }))).toBeNull();
+    expect(validateRatingRecord(makeRating({ grade: "B" }))).toBeNull();
+  });
+
+  // raw_total 88; penalty chosen so that the derived total sits on either side of a grade boundary.
+  const boundary = (points: number, total: number, grade: RatingRecord["grade"]) =>
+    makeRating({
+      total_score: total,
+      grade,
+      penalties: normalizePenalties([{ type: "soft_ad", points, label: "软广", reason: "引流" }]),
+      penalty_total: points,
+    });
+
+  it.each([
+    [-3, 85, "S", "A"],
+    [-4, 84, "A", "S"],
+    [-13, 75, "A", "B"],
+    [-14, 74, "B", "A"],
+  ] as const)("grade boundary: penalty %i → %i/%s passes, claiming %s is rejected", (pts, total, good, bad) => {
+    expect(validateRatingRecord(boundary(pts, total, good))).toMatchObject({ total_score: total, grade: good });
+    expect(validateRatingRecord(boundary(pts, total, bad))).toBeNull();
+  });
+
+  it("grade boundary 59/60 (B/C)", () => {
+    // raw 78 - 18 = 60 → B; raw 78 - 19 = 59 → C
+    const make = (pen: { type: "soft_ad" | "clickbait_anxiety"; points: number }[], total: number, grade: RatingRecord["grade"]) => {
+      const penalties = normalizePenalties(pen.map((p) => ({ ...p, label: "毒点", reason: "依据" })));
+      return makeRating({
+        breakdown: { content_45: 35, replies_35: 25, metrics_20: 18 },
+        penalties,
+        penalty_total: penalties.reduce((s, p) => s + p.points, 0),
+        total_score: total,
+        grade,
+      });
+    };
+    const sixty = [{ type: "soft_ad" as const, points: -10 }, { type: "clickbait_anxiety" as const, points: -8 }];
+    const fiftyNine = [{ type: "soft_ad" as const, points: -10 }, { type: "clickbait_anxiety" as const, points: -9 }];
+    expect(validateRatingRecord(make(sixty, 60, "B"))).toMatchObject({ total_score: 60, grade: "B" });
+    expect(validateRatingRecord(make(sixty, 60, "C"))).toBeNull();
+    expect(validateRatingRecord(make(fiftyNine, 59, "C"))).toMatchObject({ total_score: 59, grade: "C" });
+    expect(validateRatingRecord(make(fiftyNine, 59, "B"))).toBeNull();
+  });
+
+  it("rejects a forged penalty_total", () => {
+    expect(validateRatingRecord(makeRating({ penalty_total: -999 }))).toBeNull();
+    expect(validateRatingRecord(makeRating({ penalty_total: 0 }))).toBeNull();
+    expect(validateRatingRecord(makeRating({ penalty_total: "-12" as unknown as number }))).toBeNull();
+  });
+
+  it("rejects when sanitizing changes points (over cap, positive, duplicate type, invalid type)", () => {
+    const withRaw = (penalties: unknown[], penalty_total: number, total_score: number) =>
+      validateRatingRecord({ ...makeRating(), penalties, penalty_total, total_score });
+    // over cap: -99 clamps to -15 → claimed 88-99 ≠ 73
+    expect(withRaw([{ type: "soft_ad", points: -99, label: "软广", reason: "引流" }], -30, 58)).toBeNull();
+    // positive 8 is normalized to -8 → claimed +8 never matches
+    expect(withRaw([{ type: "soft_ad", points: 8, label: "软广", reason: "引流" }], 8, 96)).toBeNull();
+    // duplicate type: only the heaviest survives → -5, claimed -10
+    expect(
+      withRaw(
+        [
+          { type: "soft_ad", points: -5, label: "软广", reason: "引流" },
+          { type: "soft_ad", points: -5, label: "软广2", reason: "引流2" },
+        ],
+        -10,
+        78
+      )
+    ).toBeNull();
+    // invalid type dropped → 0, claimed -5
+    expect(withRaw([{ type: "evil", points: -5, label: "x", reason: "y" }], -5, 83)).toBeNull();
+    // garbage penalties field normalizes to [] → total must equal raw 88, claimed 76
+    expect(validateRatingRecord({ ...makeRating(), penalties: "boom" })).toBeNull();
+  });
+
+  it("passes when sanitizing only touches label/reason text (truncation, control chars)", () => {
     const v = validateRatingRecord({
       ...makeRating(),
       penalties: [
-        { type: "soft_ad", points: 99, label: "软广", reason: "引流" },
-        { type: "evil", points: -5, label: "x", reason: "y" },
+        { type: "ai_fluff", points: -4, label: "AI\u0000注水\u202E", reason: "中段车轱辘话".repeat(10) },
+        { type: "soft_ad", points: -8, label: "很长很长很长的软广钩子", reason: "文末引流私域" },
       ],
-      penalty_total: -999,
     });
-    expect(v?.penalties).toEqual([{ type: "soft_ad", points: -15, label: "软广", reason: "引流" }]);
-    expect(v?.penalty_total).toBe(-15);
+    expect(v).toMatchObject({ total_score: 76, grade: "A", penalty_total: -12 });
+    expect(v?.penalties[0]).toMatchObject({ type: "soft_ad", points: -8, label: "很长很长很长的软" });
+    expect(v?.penalties[1].label).toBe("AI 注水");
+    expect(Array.from(v!.penalties[1].reason).length).toBeLessThanOrEqual(24);
   });
 
-  it("garbage penalties field never rejects an otherwise valid record", () => {
-    expect(validateRatingRecord({ ...makeRating(), penalties: "boom" })?.penalties).toEqual([]);
+  it("returns derived (integer) breakdown values for v1.1 records", () => {
+    const v = validateRatingRecord(
+      makeRating({ breakdown: { content_45: 39.6, replies_35: 30.2, metrics_20: 17.9 } })
+    );
+    expect(v?.breakdown).toEqual({ content_45: 40, replies_35: 30, metrics_20: 18 });
+  });
+
+  it("validated output re-validates (queue cache round-trip is stable)", () => {
+    const once = validateRatingRecord(makeRating());
+    expect(validateRatingRecord(JSON.parse(JSON.stringify(once)))).toEqual(once);
+    const { penalties: _p, penalty_total: _t, ...legacy } = makeRating({ total_score: 88, grade: "S" });
+    const legacyOnce = validateRatingRecord(legacy);
+    expect(validateRatingRecord(JSON.parse(JSON.stringify(legacyOnce)))).toEqual(legacyOnce);
   });
 });
 
@@ -112,6 +232,37 @@ describe("v1.1 extension BYOK: same scoring contract as backend", () => {
       true
     );
     expect(out).toMatchObject({ raw_total: 88, penalty_total: -8, total_score: 80, grade: "A" });
+  });
+
+  it("BYOK-normalized output (hostile penalties, forged total/grade) yields a record that passes validateRatingRecord", () => {
+    for (const penalties of [
+      [],
+      [{ type: "soft_ad", points: 8, label: "软广钩子", reason: "引流私域" }],
+      [
+        { type: "soft_ad", points: -99, label: "很长很长很长的软广钩子", reason: "x".repeat(80) },
+        { type: "soft_ad", points: -3, label: "重复", reason: "重复" },
+        { type: "ai_fluff", points: -15, label: "AI\u0000注水", reason: "注水" },
+        { type: "clickbait_anxiety", points: -10, label: "标题党", reason: "未兑现" },
+        { type: "evil", points: -5, label: "x", reason: "y" },
+      ],
+    ]) {
+      const out = validateAndNormalizeByokModelOutput({ ...base, penalties }, true);
+      const record = makeRating({
+        grade: out.grade,
+        total_score: out.total_score,
+        breakdown: out.breakdown,
+        penalties: out.penalties,
+        penalty_total: out.penalty_total,
+      });
+      const v = validateRatingRecord(JSON.parse(JSON.stringify(record)));
+      expect(v).not.toBeNull();
+      expect(v).toMatchObject({
+        grade: out.grade,
+        total_score: out.total_score,
+        penalty_total: out.penalty_total,
+        penalties: out.penalties,
+      });
+    }
   });
 
   it("uses the shared prompt body (no drift from the Vertex prompt)", () => {
