@@ -1,8 +1,10 @@
 import {
   detectLongFormArticleNode,
   extractFeedArticleMeta,
+  extractPrimaryArticleTitle,
   hasArticleMarkerElement,
   isElementVisibleInViewport,
+  resolveInlineBarMountPoint,
 } from "./dom-utils";
 import { showFloatingRatingCard } from "./overlay";
 import {
@@ -24,10 +26,15 @@ import {
 import {
   GRADE_COLORS as SHARED_GRADE_COLORS,
   GRADE_SHORT_LABELS,
+  isGenericArticleTitle,
+  pickBetterTitle,
 } from "../../web/src/shared/scoring";
 
 const PROCESSED_ATTR = "data-x-worthread-id";
 const BAR_CLASS = "x-worthread-inline-bar";
+const BAR_MARKER_ATTR = "data-x-worthread-bar";
+const BAR_TWEET_ID_ATTR = "data-x-worthread-tweet-id";
+const OVERLAY_HOST_ID = "x-worthread-overlay-host";
 
 const GRADE_COLORS: Record<RatingGrade, { bg: string; fg: string; label: string }> =
   Object.fromEntries(
@@ -108,6 +115,7 @@ const mountedBars = new Map<string, Set<HTMLElement>>();
 const barShadowRoots = new WeakMap<HTMLElement, ShadowRoot>();
 const articleCandidates = new Map<string, FeedArticleCandidate>();
 const reportedFeedIds = new Set<string>();
+const reportedTitledIds = new Set<string>();
 const manuallyQueuedIds = new Set<string>();
 const pendingBatchIds = new Set<string>();
 const pendingEnqueueMap = new Map<string, FeedArticleCandidate>();
@@ -128,6 +136,8 @@ let activeRuntimeListener:
 /** Bumped on every BYOK mode broadcast; stale GET_SETTINGS replies never downgrade. */
 let modeVersion = 0;
 const barArticles = new WeakMap<HTMLElement, Element>();
+const articleToBar = new WeakMap<Element, HTMLElement>();
+const barRenderSignature = new WeakMap<HTMLElement, string>();
 
 function clearPendingBatchLookup(): void {
   pendingBatchIds.clear();
@@ -190,6 +200,7 @@ export function clearContentStateForTests(): void {
   mountedBars.clear();
   articleCandidates.clear();
   reportedFeedIds.clear();
+  reportedTitledIds.clear();
   manuallyQueuedIds.clear();
   clearPendingBatchLookup();
   pendingEnqueueMap.clear();
@@ -284,6 +295,36 @@ function rerenderAllUnratedBars(): void {
   }
 }
 
+function mergeFeedCandidate(
+  existing: FeedArticleCandidate | undefined,
+  incoming: FeedArticleCandidate
+): FeedArticleCandidate {
+  if (!existing) return incoming;
+  const authorHandle = incoming.authorHandle || existing.authorHandle;
+  const incomingNameGeneric =
+    !incoming.authorName.trim() ||
+    incoming.authorName === "X 用户" ||
+    (authorHandle !== "" &&
+      incoming.authorName.trim().toLowerCase() === `@${authorHandle.toLowerCase()}`);
+  const existingNameGeneric =
+    !existing.authorName.trim() ||
+    existing.authorName === "X 用户" ||
+    (existing.authorHandle !== "" &&
+      existing.authorName.trim().toLowerCase() === `@${existing.authorHandle.toLowerCase()}`);
+
+  return {
+    ...incoming,
+    authorHandle,
+    authorName:
+      incomingNameGeneric && !existingNameGeneric
+        ? existing.authorName
+        : incoming.authorName,
+    titleOrExcerpt: pickBetterTitle(incoming.titleOrExcerpt, existing.titleOrExcerpt),
+    likes: incoming.likes !== null ? incoming.likes : existing.likes,
+    bookmarks: incoming.bookmarks !== null ? incoming.bookmarks : existing.bookmarks,
+  };
+}
+
 function flushAutoCollectQueue(): void {
   enqueueTimer = null;
   if (!currentSettings.autoCollectFromFeed) {
@@ -307,6 +348,7 @@ function flushAutoCollectQueue(): void {
     if (!res.ok) {
       for (const item of batch) {
         reportedFeedIds.delete(item.tweetId);
+        reportedTitledIds.delete(item.tweetId);
       }
     }
   });
@@ -314,10 +356,22 @@ function flushAutoCollectQueue(): void {
 
 function scheduleAutoCollect(candidate: FeedArticleCandidate): void {
   if (!currentSettings.autoCollectFromFeed) return;
-  if (reportedFeedIds.has(candidate.tweetId)) return;
+  const hasRealTitle = !isGenericArticleTitle(candidate.titleOrExcerpt);
+  if (reportedFeedIds.has(candidate.tweetId)) {
+    // Allow one follow-up enqueue when an earlier generic fallback ("X 长文")
+    // gets upgraded to a real visible article title after hydration / scroll.
+    if (!hasRealTitle || reportedTitledIds.has(candidate.tweetId)) return;
+  }
 
   reportedFeedIds.add(candidate.tweetId);
-  pendingEnqueueMap.set(candidate.tweetId, candidate);
+  if (hasRealTitle) {
+    reportedTitledIds.add(candidate.tweetId);
+  }
+  const prevQueued = pendingEnqueueMap.get(candidate.tweetId);
+  pendingEnqueueMap.set(
+    candidate.tweetId,
+    mergeFeedCandidate(prevQueued, candidate)
+  );
 
   if (enqueueTimer !== null) return;
   enqueueTimer = setTimeout(flushAutoCollectQueue, 400);
@@ -338,6 +392,18 @@ function buildFallbackCandidate(tweetId: string): FeedArticleCandidate | null {
   };
 }
 
+function computeBarRenderSignature(
+  tweetId: string,
+  rating?: RatingRecord
+): string {
+  const ratingSig = rating
+    ? `rated:${rating.grade}:${rating.total_score}:${rating.rated_at}`
+    : `unrated:${currentSettings.autoCollectFromFeed ? "auto" : "manual"}:${
+        manuallyQueuedIds.has(tweetId) ? "q" : "nq"
+      }`;
+  return `${tweetId}|${ratingSig}`;
+}
+
 export function renderBarContent(
   bar: HTMLElement,
   tweetId: string,
@@ -345,11 +411,15 @@ export function renderBarContent(
   candidateMeta?: FeedArticleCandidate
 ): ShadowRoot {
   if (candidateMeta) {
-    articleCandidates.set(tweetId, candidateMeta);
+    articleCandidates.set(
+      tweetId,
+      mergeFeedCandidate(articleCandidates.get(tweetId), candidateMeta)
+    );
   }
 
   const shadow = getOrCreateClosedShadowRoot(bar);
   const gradeStyle = rating ? GRADE_COLORS[rating.grade] : null;
+  barRenderSignature.set(bar, computeBarRenderSignature(tweetId, rating));
 
   shadow.replaceChildren();
 
@@ -404,8 +474,20 @@ export function renderBarContent(
         }
         e.stopPropagation();
 
-        const candidate =
-          articleCandidates.get(tweetId) ?? buildFallbackCandidate(tweetId);
+        let candidate = articleCandidates.get(tweetId) ?? null;
+        if (!candidate || isGenericArticleTitle(candidate.titleOrExcerpt)) {
+          const ownerArticle = barArticles.get(bar);
+          if (ownerArticle) {
+            const freshMeta = extractFeedArticleMeta(ownerArticle);
+            if (freshMeta && freshMeta.tweetId === tweetId) {
+              candidate = mergeFeedCandidate(candidate ?? undefined, freshMeta);
+              articleCandidates.set(tweetId, candidate);
+            }
+          }
+        }
+        if (!candidate) {
+          candidate = buildFallbackCandidate(tweetId);
+        }
         if (!candidate) {
           errEl.textContent = "无效推文 ID";
           return;
@@ -423,6 +505,9 @@ export function renderBarContent(
         if (res.ok) {
           manuallyQueuedIds.add(tweetId);
           reportedFeedIds.add(tweetId);
+          if (!isGenericArticleTitle(candidate.titleOrExcerpt)) {
+            reportedTitledIds.add(tweetId);
+          }
           if (mountedBars.get(tweetId)?.has(bar)) {
             updateAllBarsForTweet(tweetId, cachedRatings.get(tweetId));
           } else {
@@ -484,15 +569,173 @@ export function renderBarContent(
   return shadow;
 }
 
+function isBarConnected(bar: HTMLElement): boolean {
+  return bar.isConnected !== false;
+}
+
+function isWorthReadBarElement(node: Element | null | undefined): node is HTMLElement {
+  if (!node) return false;
+  if (typeof node.getAttribute === "function" && node.getAttribute(BAR_MARKER_ATTR) === "1") {
+    return true;
+  }
+  const className =
+    typeof (node as HTMLElement).className === "string"
+      ? (node as HTMLElement).className
+      : typeof node.getAttribute === "function"
+        ? node.getAttribute("class") || ""
+        : "";
+  return className.split(/\s+/).includes(BAR_CLASS);
+}
+
+function detachBarFromTracking(bar: HTMLElement): void {
+  for (const [id, set] of mountedBars.entries()) {
+    if (set.delete(bar) && set.size === 0) {
+      mountedBars.delete(id);
+    }
+  }
+}
+
+function removeBarElement(bar: HTMLElement): void {
+  detachBarFromTracking(bar);
+  try {
+    if (typeof bar.remove === "function") {
+      bar.remove();
+      return;
+    }
+    const parent = bar.parentElement as
+      | (Element & { removeChild?: (child: Element) => void; children?: Element[] })
+      | null;
+    if (parent && typeof parent.removeChild === "function") {
+      parent.removeChild(bar);
+    } else if (parent && Array.isArray(parent.children)) {
+      const idx = parent.children.indexOf(bar);
+      if (idx >= 0) parent.children.splice(idx, 1);
+      (bar as unknown as { parentElement: Element | null }).parentElement = null;
+    }
+  } catch {
+    // Ignore detach errors on synthetic test nodes
+  }
+}
+
+function isDescendantOrSelf(node: Element | null | undefined, ancestor: Element): boolean {
+  let cur: Element | null | undefined = node;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function areNestedElements(a: Element | undefined, b: Element): boolean {
+  if (!a) return false;
+  return a === b || isDescendantOrSelf(a, b) || isDescendantOrSelf(b, a);
+}
+
+function isDetailPageForTweet(tweetId: string): boolean {
+  if (typeof window === "undefined") return false;
+  const pathname = (window as { location?: { pathname?: unknown } }).location?.pathname;
+  if (typeof pathname !== "string" || pathname.length === 0) return false;
+  return (
+    pathname.includes(`/status/${tweetId}`) ||
+    pathname.includes(`/statuses/${tweetId}`) ||
+    pathname.includes(`/article/${tweetId}`) ||
+    pathname.includes(`/articles/${tweetId}`)
+  );
+}
+
+function findDedupeScopeRoot(article: Element, tweetId: string): Element | null {
+  let cur: Element | null = article.parentElement;
+  for (let depth = 0; depth < 12 && cur; depth += 1) {
+    const testId = typeof cur.getAttribute === "function" ? cur.getAttribute("data-testid") : null;
+    if (testId === "cellInnerDiv" || testId === "twitterArticleReadView") {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  if (isDetailPageForTweet(tweetId) && typeof document !== "undefined" && document.body) {
+    return document.body;
+  }
+  return null;
+}
+
+function collectBarsInElement(root: Element | null): HTMLElement[] {
+  if (!root) return [];
+  const found = new Set<HTMLElement>();
+  if (typeof root.querySelectorAll === "function") {
+    try {
+      for (const el of Array.from(
+        root.querySelectorAll(`.${BAR_CLASS}, [${BAR_MARKER_ATTR}="1"]`)
+      )) {
+        if (isWorthReadBarElement(el)) found.add(el);
+      }
+    } catch {
+      // Fallback to child traversal in lightweight mock DOMs
+    }
+  }
+  const directChildren = (root as { children?: ArrayLike<Element> }).children;
+  if (directChildren) {
+    for (const child of Array.from(directChildren)) {
+      if (isWorthReadBarElement(child)) found.add(child);
+    }
+  }
+  return Array.from(found);
+}
+
+function insertBarAtMountPoint(
+  bar: HTMLElement,
+  parent: Element,
+  before: Element | null
+): void {
+  if (before && typeof parent.insertBefore === "function") {
+    parent.insertBefore(bar, before);
+    return;
+  }
+  parent.appendChild(bar);
+}
+
+function isAlreadyAtMountPoint(
+  bar: HTMLElement,
+  parent: Element,
+  before: Element | null
+): boolean {
+  if (bar.parentElement !== parent) return false;
+  if (!before) return true;
+  const nextEl = (bar as { nextElementSibling?: Element | null }).nextElementSibling;
+  if (nextEl !== undefined) {
+    return nextEl === before;
+  }
+  const siblings = (parent as { children?: ArrayLike<Element> }).children;
+  if (siblings) {
+    const arr = Array.from(siblings);
+    const idx = arr.indexOf(bar);
+    return idx >= 0 && arr[idx + 1] === before;
+  }
+  return true;
+}
+
 function updateAllBarsForTweet(tweetId: string, rating?: RatingRecord) {
   const bars = mountedBars.get(tweetId);
   if (!bars) return;
   const candidate = articleCandidates.get(tweetId);
-  for (const bar of bars) {
-    if (!bar.isConnected) {
+  const seenParents = new Set<Element>();
+  const seenArticles: Element[] = [];
+  for (const bar of Array.from(bars)) {
+    if (!isBarConnected(bar) || !barShadowRoots.has(bar)) {
       bars.delete(bar);
       continue;
     }
+    const parent = bar.parentElement;
+    const ownerArticle = barArticles.get(bar);
+    const duplicateParent = parent !== null && seenParents.has(parent);
+    const duplicateArticle =
+      ownerArticle !== undefined &&
+      seenArticles.some((seen) => areNestedElements(seen, ownerArticle));
+    if (duplicateParent || duplicateArticle) {
+      removeBarElement(bar);
+      continue;
+    }
+    if (parent) seenParents.add(parent);
+    if (ownerArticle) seenArticles.push(ownerArticle);
     renderBarContent(bar, tweetId, rating, candidate);
   }
 }
@@ -534,55 +777,191 @@ function scheduleBatchLookup(tweetId: string) {
 }
 
 function hasConnectedBarForArticle(tweetId: string, article: Element): boolean {
+  const mapped = articleToBar.get(article);
+  if (
+    mapped &&
+    isBarConnected(mapped) &&
+    barShadowRoots.has(mapped) &&
+    mapped.getAttribute(BAR_TWEET_ID_ATTR) === tweetId
+  ) {
+    return true;
+  }
   const bars = mountedBars.get(tweetId);
   if (!bars) return false;
   for (const bar of bars) {
-    if (bar.isConnected !== false && barArticles.get(bar) === article) {
+    if (isBarConnected(bar) && barShadowRoots.has(bar) && barArticles.get(bar) === article) {
+      articleToBar.set(article, bar);
       return true;
     }
   }
   return false;
 }
 
-function mountBarOnArticle(
+/**
+ * Strictly idempotent single-bar mount & reconciliation for an X Article:
+ * guarantees at most ONE `.x-worthread-inline-bar` across the article, its mount
+ * container, nested `<article>` wrappers, and its enclosing cell/read-view scope,
+ * cleaning up any stale/unowned/duplicate nodes and updating the surviving bar in-place.
+ */
+function ensureSingleBarForArticle(
   article: Element,
   tweetId: string,
   candidateMeta: FeedArticleCandidate | null
-) {
+): HTMLElement {
+  let mergedCandidate = articleCandidates.get(tweetId);
   if (candidateMeta) {
-    articleCandidates.set(tweetId, candidateMeta);
+    mergedCandidate = mergeFeedCandidate(mergedCandidate, candidateMeta);
+    articleCandidates.set(tweetId, mergedCandidate);
     if (currentSettings.autoCollectFromFeed) {
-      scheduleAutoCollect(candidateMeta);
+      scheduleAutoCollect(mergedCandidate);
     }
   }
 
-  if (article.getAttribute(PROCESSED_ATTR) === tweetId) return;
-  article.setAttribute(PROCESSED_ATTR, tweetId);
+  const { parent: mountParent, before: mountBefore } =
+    resolveInlineBarMountPoint(article);
+  const scopeRoot = findDedupeScopeRoot(article, tweetId);
 
-  const bar = document.createElement("div");
-  bar.className = BAR_CLASS;
+  const existingBars = new Set<HTMLElement>();
+  const addIfRelevant = (bar: HTMLElement, requireMatchingOrUnsetId: boolean) => {
+    const barTweetId =
+      typeof bar.getAttribute === "function" ? bar.getAttribute(BAR_TWEET_ID_ATTR) : null;
+    if (requireMatchingOrUnsetId && barTweetId && barTweetId !== tweetId) return;
+    existingBars.add(bar);
+  };
 
-  barArticles.set(bar, article);
-
-  const actionBar = article.querySelector('[role="group"]');
-  if (actionBar && actionBar.parentElement) {
-    actionBar.parentElement.insertBefore(bar, actionBar);
-  } else {
-    article.appendChild(bar);
+  for (const bar of collectBarsInElement(article)) {
+    const barTweetId =
+      typeof bar.getAttribute === "function" ? bar.getAttribute(BAR_TWEET_ID_ATTR) : null;
+    // Keep bars inside nested quoted tweets untouched unless they belong to this tweetId.
+    let insideDifferentNestedArticle = false;
+    let cur: Element | null = bar.parentElement;
+    while (cur && cur !== article) {
+      const tag = (cur.tagName || "").toUpperCase();
+      const testId =
+        typeof cur.getAttribute === "function" ? cur.getAttribute("data-testid") : null;
+      if (
+        (tag === "ARTICLE" || testId === "quoteTweet" || testId === "quotedTweet") &&
+        barTweetId &&
+        barTweetId !== tweetId
+      ) {
+        insideDifferentNestedArticle = true;
+        break;
+      }
+      cur = cur.parentElement;
+    }
+    if (!insideDifferentNestedArticle) {
+      existingBars.add(bar);
+    }
   }
+
+  for (const bar of collectBarsInElement(mountParent)) {
+    // Only bars that are direct children of mountParent share the exact anchor container.
+    if (bar.parentElement === mountParent) {
+      existingBars.add(bar);
+    }
+  }
+
+  if (scopeRoot) {
+    for (const bar of collectBarsInElement(scopeRoot)) {
+      addIfRelevant(bar, true);
+    }
+  }
+
+  const trackedForTweet = mountedBars.get(tweetId);
+  if (trackedForTweet) {
+    for (const bar of trackedForTweet) {
+      const ownerArticle = barArticles.get(bar);
+      if (
+        areNestedElements(ownerArticle, article) ||
+        bar.parentElement === mountParent ||
+        (scopeRoot !== null && isDescendantOrSelf(bar, scopeRoot))
+      ) {
+        existingBars.add(bar);
+      }
+    }
+  }
+
+  let keeper: HTMLElement | null = null;
+  for (const bar of existingBars) {
+    if (!barShadowRoots.has(bar) || !isBarConnected(bar)) continue;
+    const barTweetId =
+      typeof bar.getAttribute === "function" ? bar.getAttribute(BAR_TWEET_ID_ATTR) : null;
+    if (
+      isAlreadyAtMountPoint(bar, mountParent, mountBefore) &&
+      barTweetId === tweetId
+    ) {
+      keeper = bar;
+      break;
+    }
+    if (!keeper) {
+      keeper = bar;
+    }
+  }
+
+  for (const bar of existingBars) {
+    if (bar !== keeper) {
+      removeBarElement(bar);
+    }
+  }
+
+  if (!keeper) {
+    keeper = document.createElement("div");
+    keeper.className = BAR_CLASS;
+    keeper.setAttribute(BAR_MARKER_ATTR, "1");
+    keeper.setAttribute(BAR_TWEET_ID_ATTR, tweetId);
+    insertBarAtMountPoint(keeper, mountParent, mountBefore);
+    barArticles.set(keeper, article);
+  } else {
+    const prevTweetId =
+      typeof keeper.getAttribute === "function"
+        ? keeper.getAttribute(BAR_TWEET_ID_ATTR)
+        : null;
+    if (prevTweetId && prevTweetId !== tweetId) {
+      const oldSet = mountedBars.get(prevTweetId);
+      if (oldSet) {
+        oldSet.delete(keeper);
+        if (oldSet.size === 0) mountedBars.delete(prevTweetId);
+      }
+    }
+    keeper.setAttribute(BAR_MARKER_ATTR, "1");
+    keeper.setAttribute(BAR_TWEET_ID_ATTR, tweetId);
+
+    const existingOwner = barArticles.get(keeper);
+    const ownedBySameArticle = !existingOwner || existingOwner === article;
+    const upgradeFromFallbackAppend =
+      existingOwner !== undefined &&
+      keeper.parentElement === existingOwner &&
+      mountBefore !== null;
+    if (
+      (ownedBySameArticle || upgradeFromFallbackAppend) &&
+      !isAlreadyAtMountPoint(keeper, mountParent, mountBefore)
+    ) {
+      insertBarAtMountPoint(keeper, mountParent, mountBefore);
+      barArticles.set(keeper, article);
+    } else if (!existingOwner) {
+      barArticles.set(keeper, article);
+    }
+  }
+
+  article.setAttribute(PROCESSED_ATTR, tweetId);
+  articleToBar.set(article, keeper);
 
   let set = mountedBars.get(tweetId);
   if (!set) {
     set = new Set();
     mountedBars.set(tweetId, set);
   }
-  set.add(bar);
+  set.add(keeper);
 
-  const existing = cachedRatings.get(tweetId);
-  renderBarContent(bar, tweetId, existing, candidateMeta ?? undefined);
-  if (!existing && !currentSettings.hasByokKey) {
+  const existingRating = cachedRatings.get(tweetId);
+  const nextSig = computeBarRenderSignature(tweetId, existingRating);
+  if (barRenderSignature.get(keeper) !== nextSig) {
+    renderBarContent(keeper, tweetId, existingRating, mergedCandidate);
+  }
+  if (!existingRating && !currentSettings.hasByokKey) {
     scheduleBatchLookup(tweetId);
   }
+  return keeper;
 }
 
 function observePendingArticle(article: Element): void {
@@ -683,16 +1062,65 @@ export async function applySettingsUpdatedBroadcast(
   return true;
 }
 
+function isOwnUiNode(node: Node): boolean {
+  if (!node || node.nodeType !== 1) return false;
+  const el = node as Element;
+  return el.id === OVERLAY_HOST_ID || isWorthReadBarElement(el);
+}
+
+function mutationsNeedFeedScan(records?: MutationRecord[]): boolean {
+  if (!records || records.length === 0) return true;
+  for (const record of records) {
+    if (record.type !== "childList") continue;
+    for (const list of [record.addedNodes, record.removedNodes]) {
+      if (!list) continue;
+      for (const node of Array.from(list)) {
+        if (node.nodeType === 1 && !isOwnUiNode(node)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export function scanFeed() {
   const articles = document.querySelectorAll("article");
   for (const article of Array.from(articles)) {
     const processedId = article.getAttribute(PROCESSED_ATTR);
     if (processedId && hasConnectedBarForArticle(processedId, article)) {
-      if (currentSettings.autoCollectFromFeed && !reportedFeedIds.has(processedId)) {
-        const existingCandidate = articleCandidates.get(processedId);
-        if (existingCandidate) {
-          scheduleAutoCollect(existingCandidate);
+      const barsInArticle = collectBarsInElement(article).filter((b) => {
+        const id = typeof b.getAttribute === "function" ? b.getAttribute(BAR_TWEET_ID_ATTR) : null;
+        return !id || id === processedId;
+      });
+      if (barsInArticle.length > 1) {
+        ensureSingleBarForArticle(
+          article,
+          processedId,
+          articleCandidates.get(processedId) ?? null
+        );
+        continue;
+      }
+
+      const existingCandidate = articleCandidates.get(processedId);
+      if (existingCandidate && isGenericArticleTitle(existingCandidate.titleOrExcerpt)) {
+        const upgradedTitle = extractPrimaryArticleTitle(article);
+        if (!isGenericArticleTitle(upgradedTitle)) {
+          const upgraded = mergeFeedCandidate(existingCandidate, {
+            ...existingCandidate,
+            titleOrExcerpt: upgradedTitle,
+          });
+          articleCandidates.set(processedId, upgraded);
+          if (currentSettings.autoCollectFromFeed) {
+            scheduleAutoCollect(upgraded);
+          }
         }
+      } else if (
+        currentSettings.autoCollectFromFeed &&
+        !reportedFeedIds.has(processedId) &&
+        existingCandidate
+      ) {
+        scheduleAutoCollect(existingCandidate);
       }
       continue;
     }
@@ -712,7 +1140,7 @@ export function scanFeed() {
     const detected = detectLongFormArticleNode(article);
     if (detected.isCandidate && detected.tweetId) {
       const candidateMeta = extractFeedArticleMeta(article, detected);
-      mountBarOnArticle(article, detected.tweetId, candidateMeta);
+      ensureSingleBarForArticle(article, detected.tweetId, candidateMeta);
     }
   }
 }
@@ -745,8 +1173,10 @@ export function setupFeedObservers(): () => void {
     typeof document !== "undefined" &&
     document.body
   ) {
-    activeMutationObserver = new MutationObserver(() => {
-      scheduleDebouncedScan(300, false);
+    activeMutationObserver = new MutationObserver((records) => {
+      if (mutationsNeedFeedScan(records)) {
+        scheduleDebouncedScan(300, false);
+      }
     });
     activeMutationObserver.observe(document.body, {
       childList: true,

@@ -22,6 +22,8 @@ import {
   ACTION_LABELS,
   GRADE_COLORS,
   formatPenaltySummary,
+  isGenericArticleTitle,
+  pickBetterTitle,
 } from "../../web/src/shared/scoring";
 
 const SETTINGS_KEY = "x_worthread_settings";
@@ -291,9 +293,11 @@ export function renderQueueItemsDom(
 
     const titleText =
       item.status === "rated" && item.rating?.title
-        ? item.rating.title
-        : item.titleOrExcerpt;
-    card.appendChild(createEl("div", "q-title", titleText));
+        ? pickBetterTitle(item.rating.title, item.titleOrExcerpt)
+        : pickBetterTitle(item.titleOrExcerpt, item.rating?.title);
+    const titleEl = createEl("div", "q-title", titleText);
+    titleEl.title = titleText;
+    card.appendChild(titleEl);
 
     if (item.status === "rated" && item.rating) {
       const verdictEl = createEl("div", "q-verdict", item.rating.verdict);
@@ -731,7 +735,14 @@ function initPopup(): void {
     itemErrors.delete(tweetId);
     queueItems = queueItems.map((item) =>
       item.tweetId === tweetId
-        ? { ...item, status: "rated" as const, rating }
+        ? {
+            ...item,
+            titleOrExcerpt: isGenericArticleTitle(item.titleOrExcerpt)
+              ? pickBetterTitle(rating.title, item.titleOrExcerpt)
+              : item.titleOrExcerpt,
+            status: "rated" as const,
+            rating,
+          }
         : item
     );
   }

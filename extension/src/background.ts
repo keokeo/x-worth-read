@@ -1,4 +1,8 @@
 import {
+  isGenericArticleTitle,
+  pickBetterTitle,
+} from "../../web/src/shared/scoring";
+import {
   BYOK_CLEAR_NOT_REMOVED_MESSAGE,
   BYOK_READBACK_FAILED_MESSAGE,
   BYOK_SAVE_EMPTY_NOT_REMOVED_MESSAGE,
@@ -285,6 +289,53 @@ export async function refreshActionBadgeFromStorage(): Promise<void> {
   await syncActionBadge(state.items);
 }
 
+function isGenericAuthorName(name: string, handle: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === "X 用户") return true;
+  if (handle && trimmed.toLowerCase() === `@${handle.toLowerCase()}`) return true;
+  return false;
+}
+
+function mergeQueueCandidate(
+  existing: QueueItem,
+  incoming: FeedArticleCandidate
+): FeedArticleCandidate {
+  const authorHandle = incoming.authorHandle || existing.authorHandle;
+  const authorName =
+    isGenericAuthorName(incoming.authorName, authorHandle) &&
+    !isGenericAuthorName(existing.authorName, existing.authorHandle)
+      ? existing.authorName
+      : incoming.authorName;
+  return {
+    ...incoming,
+    authorHandle,
+    authorName,
+    titleOrExcerpt: pickBetterTitle(incoming.titleOrExcerpt, existing.titleOrExcerpt),
+    likes: incoming.likes !== null ? incoming.likes : existing.likes,
+    bookmarks: incoming.bookmarks !== null ? incoming.bookmarks : existing.bookmarks,
+  };
+}
+
+function applyRatingToQueueItem(item: QueueItem, rating: RatingRecord): QueueItem {
+  const authorHandle = item.authorHandle || rating.author_handle;
+  const authorName =
+    isGenericAuthorName(item.authorName, authorHandle) &&
+    rating.author_name.trim().length > 0
+      ? rating.author_name.trim()
+      : item.authorName;
+  const titleOrExcerpt = isGenericArticleTitle(item.titleOrExcerpt)
+    ? pickBetterTitle(rating.title, item.titleOrExcerpt)
+    : item.titleOrExcerpt;
+  return {
+    ...item,
+    authorHandle,
+    authorName,
+    titleOrExcerpt,
+    status: "rated",
+    rating,
+  };
+}
+
 export async function syncRatingsToQueue(ratings: RatingRecord[]): Promise<void> {
   if (ratings.length === 0) return;
   if (typeof chrome === "undefined" || !chrome.storage?.local) return;
@@ -305,11 +356,7 @@ export async function syncRatingsToQueue(ratings: RatingRecord[]): Promise<void>
       const matched = validRatings.get(item.tweetId);
       if (!matched) return item;
       changed = true;
-      return {
-        ...item,
-        status: "rated" as const,
-        rating: matched,
-      };
+      return applyRatingToQueueItem(item, matched);
     });
 
     if (changed) {
@@ -352,6 +399,7 @@ export async function handleEnqueueFeedArticles(
       const existing = itemMap.get(candidate.tweetId);
 
       if (existing) {
+        const merged = mergeQueueCandidate(existing, candidate);
         const nextStatus =
           existing.status === "rated" && existing.rating
             ? "rated"
@@ -362,21 +410,23 @@ export async function handleEnqueueFeedArticles(
           existing.status === "rated" && existing.rating
             ? existing.rating
             : cachedRating ?? undefined;
-        const updated: QueueItem = {
-          ...candidate,
+        const base: QueueItem = {
+          ...merged,
           discoveredAt: manual ? nextDiscoveredIso() : existing.discoveredAt,
           status: nextStatus,
           ...(nextRating ? { rating: nextRating } : {}),
         };
+        const updated = nextRating ? applyRatingToQueueItem(base, nextRating) : base;
         itemMap.set(candidate.tweetId, updated);
         mutated = true;
       } else {
-        const newItem: QueueItem = {
+        const base: QueueItem = {
           ...candidate,
           discoveredAt: nextDiscoveredIso(),
           status: cachedRating ? "rated" : "pending",
           ...(cachedRating ? { rating: cachedRating } : {}),
         };
+        const newItem = cachedRating ? applyRatingToQueueItem(base, cachedRating) : base;
         itemMap.set(candidate.tweetId, newItem);
         addedCount += 1;
         mutated = true;
@@ -411,11 +461,7 @@ export async function handleGetQueue(): Promise<RuntimeResponse> {
       const cached = getFromMemoryCache(item.tweetId);
       if (!cached) return item;
       changed = true;
-      return {
-        ...item,
-        status: "rated" as const,
-        rating: cached,
-      };
+      return applyRatingToQueueItem(item, cached);
     });
 
     if (changed) {

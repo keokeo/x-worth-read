@@ -97,4 +97,58 @@ describe("FxTwitter X-Article-only eligibility", () => {
       fetchTweetFromFxTwitter(tweetId, { fetchImpl: fetchImpl as never })
     ).rejects.toBeInstanceOf(NotLongFormError);
   });
+
+  it("normalizes article.title whitespace/newlines and never falls back to a bare t.co or x.com/i/article URL as title", async () => {
+    const withNewlineTitle = mockJsonFetch({
+      tweet: {
+        id: tweetId,
+        text: "https://t.co/abc123",
+        author: { name: "K哥", screen_name: "KeoKeoZ" },
+        article: {
+          title: "  抖音官方 CLI 完整实测\n与开发手册  ",
+          content: { blocks: [{ text: "正文第一段。" }] },
+        },
+      },
+    });
+    const parsed1 = await fetchTweetFromFxTwitter(tweetId, {
+      fetchImpl: withNewlineTitle as never,
+    });
+    expect(parsed1.title).toBe("抖音官方 CLI 完整实测 与开发手册");
+
+    // When article.title is missing or a bare t.co URL, derive from meaningful blocks/preview_text instead of URL
+    const withBareUrlTitle = mockJsonFetch({
+      tweet: {
+        id: tweetId,
+        text: "https://t.co/shortlink",
+        author: { name: "K哥", screen_name: "KeoKeoZ" },
+        article: {
+          title: "https://t.co/shortlink",
+          preview_text: "https://x.com/i/article/2128888447733792771\n真实正文首行作为兜底标题",
+          content: { blocks: [{ text: "https://t.co/shortlink" }, { text: "真实正文首行作为兜底标题" }] },
+        },
+      },
+    });
+    const parsed2 = await fetchTweetFromFxTwitter(tweetId, {
+      fetchImpl: withBareUrlTitle as never,
+    });
+    expect(parsed2.title).toBe("真实正文首行作为兜底标题");
+
+    // When all fields are bare URLs, gracefully fall back to "无标题 X 长文"
+    const onlyUrls = mockJsonFetch({
+      tweet: {
+        id: tweetId,
+        text: "https://t.co/onlyurl",
+        author: { name: "K哥", screen_name: "KeoKeoZ" },
+        article: {
+          title: "",
+          preview_text: "https://t.co/onlyurl",
+          content: { blocks: [] },
+        },
+      },
+    });
+    const parsed3 = await fetchTweetFromFxTwitter(tweetId, {
+      fetchImpl: onlyUrls as never,
+    });
+    expect(parsed3.title).toBe("无标题 X 长文");
+  });
 });

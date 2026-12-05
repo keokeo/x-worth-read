@@ -11,6 +11,7 @@ import {
   GRADE_COLORS,
   breakdownBars,
   formatPenaltySummary,
+  pickBetterTitle,
 } from "../../web/src/shared/scoring";
 
 const OVERLAY_HOST_ID = "x-worthread-overlay-host";
@@ -393,9 +394,13 @@ export function showFloatingRatingCard(
   card.appendChild(tagsWrap);
 
   // Article title
-  card.appendChild(
-    createEl("div", "title", `@${rating.author_handle}｜${rating.title}`)
-  );
+  const displayTitle = pickBetterTitle(rating.title, undefined, "无标题 X 长文");
+  const headingText = rating.author_handle.trim()
+    ? `@${rating.author_handle.trim()}｜${displayTitle}`
+    : displayTitle;
+  const titleEl = createEl("div", "title", headingText);
+  titleEl.title = displayTitle;
+  card.appendChild(titleEl);
 
   // Meta strip: read time + public counts (display only, never scored)
   const metricsDiv = createEl("div", "metrics");

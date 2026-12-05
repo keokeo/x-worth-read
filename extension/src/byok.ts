@@ -20,6 +20,7 @@ import {
   computeLayer1Metrics,
   gradeFromScore,
   normalizeModelRating,
+  resolveFxArticleTitle,
   SCORING_VERSION,
   toSafeCount,
   type NormalizedModelRating,
@@ -547,15 +548,6 @@ function createTimeoutSignal(ms: number): AbortSignal | undefined {
   return undefined;
 }
 
-function deriveTitleFromText(text: string): string {
-  const firstLine = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return "无标题 X 长文";
-  return firstLine.length > 90 ? `${firstLine.slice(0, 87)}...` : firstLine;
-}
-
 interface FxTwitterPayload {
   tweet?: {
     text?: string;
@@ -745,8 +737,7 @@ export async function rateTweetWithByok(
     /^https?:\/\//i.test(tweet.author.avatar_url)
       ? tweet.author.avatar_url
       : null;
-  const title =
-    (tweet.article?.title || "").trim() || deriveTitleFromText(content);
+  const title = resolveFxArticleTitle(tweet.article, content);
 
   const metrics = computeLayer1Metrics(content, {
     likes: toSafeCount(tweet.likes),

@@ -5,6 +5,7 @@ import {
   breakdownBars,
   formatBreakdown,
   formatPenaltySummary,
+  pickBetterTitle,
 } from "../../web/src/shared/scoring";
 
 function drawRoundRect(
@@ -227,8 +228,12 @@ export function computeRatingCardLayout(
     penalty = { ...take(M.penaltyPadV + lines.length * M.penaltyLineH, 14), lines };
   }
 
+  const displayTitle = pickBetterTitle(rating.title, undefined, "无标题 X 长文");
+  const titleHeading = rating.author_handle.trim()
+    ? `@${rating.author_handle.trim()}｜${displayTitle}`
+    : displayTitle;
   const titleLines = wrapTextLines(
-    `@${rating.author_handle}｜${rating.title}`,
+    titleHeading,
     contentW,
     2,
     charW(CARD_FONTS.title)

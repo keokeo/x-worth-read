@@ -1,3 +1,4 @@
+import { resolveFxArticleTitle } from "../shared/scoring";
 import { proxyFetch, type ProxyFetchOptions } from "./http";
 import type { FetchedTweet } from "./types";
 import { isValidTweetId, InvalidInputError } from "./validation";
@@ -80,15 +81,6 @@ function toSafeCount(value: unknown): number {
   return Math.floor(n);
 }
 
-function deriveTitleFromText(text: string): string {
-  const firstLine = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return "无标题 X 长文";
-  return firstLine.length > 90 ? `${firstLine.slice(0, 87)}...` : firstLine;
-}
-
 /** Hard cap for the FxTwitter fetch; callers may pass a smaller remaining budget. */
 export const FXTWITTER_TIMEOUT_MS = 18_000;
 
@@ -167,7 +159,7 @@ export async function fetchTweetFromFxTwitter(
 
   const authorHandle = (tweet.author?.screen_name || "unknown").trim();
   const authorName = (tweet.author?.name || authorHandle).trim();
-  const title = (tweet.article?.title || "").trim() || deriveTitleFromText(content);
+  const title = resolveFxArticleTitle(tweet.article, content);
 
   return {
     tweet_id: tweetId,

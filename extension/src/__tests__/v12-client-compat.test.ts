@@ -203,9 +203,9 @@ describe("v1.2 extension package: replies / engagement dimensions and TwitterAPI
     for (const banned of ["TwitterAPI", "byokTwitterApiIoKey", "评论"]) expect(popupHtml).not.toContain(banned);
   });
 
-  it("manifest: v1.2.0, fixed key unchanged, no twitterapi.io host permission", () => {
+  it("manifest: v1.2.1, fixed key unchanged, no twitterapi.io host permission", () => {
     const manifest = manifestJson as Record<string, unknown>;
-    expect(manifest.version).toBe("1.2.0");
+    expect(manifest.version).toBe("1.2.1");
     expect(JSON.stringify(manifest)).not.toContain("twitterapi");
     for (const banned of ["评论风向", "互动比值", "互动率"]) expect(String(manifest.description)).not.toContain(banned);
     expect(String(manifest.key)).toMatch(/^MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAukJlEDqkBbPDipfkOzFHPuHMOw6qI2dQ/);

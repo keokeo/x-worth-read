@@ -150,6 +150,118 @@ export function sanitizeShortText(value: unknown, maxLen: number): string {
   return (chars.length > maxLen ? chars.slice(0, maxLen).join("") : cleaned).trim();
 }
 
+const GENERIC_ARTICLE_TITLE_SET = new Set([
+  "x 长文",
+  "无标题 x 长文",
+  "article",
+  "x article",
+  "文章",
+  "长文",
+  "read",
+  "阅读",
+  "show more",
+  "显示更多",
+]);
+
+const BARE_URL_REGEX =
+  /^(?:https?:\/\/\S+|(?:www\.)?(?:t\.co|x\.com|twitter\.com)\/\S+)$/i;
+
+const STANDALONE_URL_TOKEN_REGEX =
+  /(?:^|\s)(?:https?:\/\/\S+|(?:www\.)?(?:t\.co|x\.com|twitter\.com)\/\S+)(?=\s|$)/gi;
+
+/** 判断文本是否仅由裸链接（如 t.co 短链或 x.com/i/article/...）组成。 */
+export function isBareUrlText(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && BARE_URL_REGEX.test(trimmed);
+}
+
+/** 剥离文本中独立的短链 / X 文章链接，避免把 t.co 链接当成标题展示。 */
+export function stripStandaloneUrls(raw: string): string {
+  return raw
+    .replace(UNSAFE_TEXT_CHARS, " ")
+    .replace(STANDALONE_URL_TOKEN_REGEX, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** 判断标题是否为空、通用占位词（如「X 长文」「Article」）或裸链接。 */
+export function isGenericArticleTitle(raw: string | null | undefined): boolean {
+  if (typeof raw !== "string") return true;
+  const normalized = raw.replace(UNSAFE_TEXT_CHARS, " ").replace(/\s+/g, " ").trim();
+  if (!normalized) return true;
+  if (GENERIC_ARTICLE_TITLE_SET.has(normalized.toLowerCase())) return true;
+  return isBareUrlText(normalized);
+}
+
+/**
+ * 合并两个候选标题时保留真实标题，绝不用通用占位词或裸链接覆盖已有真实标题。
+ */
+export function pickBetterTitle(
+  preferred: string | null | undefined,
+  fallback: string | null | undefined,
+  defaultTitle = "X 长文"
+): string {
+  const p = typeof preferred === "string" ? preferred.replace(UNSAFE_TEXT_CHARS, " ").replace(/\s+/g, " ").trim() : "";
+  const f = typeof fallback === "string" ? fallback.replace(UNSAFE_TEXT_CHARS, " ").replace(/\s+/g, " ").trim() : "";
+  if (!isGenericArticleTitle(p)) return p;
+  if (!isGenericArticleTitle(f)) return f;
+  return p || f || defaultTitle;
+}
+
+export interface FxArticleTitleInput {
+  title?: unknown;
+  preview_text?: unknown;
+  content?: {
+    blocks?: Array<{ text?: unknown }>;
+  };
+}
+
+function firstMeaningfulLine(raw: string | null | undefined, maxLen = 90): string {
+  if (typeof raw !== "string" || raw.trim().length === 0) return "";
+  for (const line of raw.split(/\r?\n/)) {
+    const cleaned = stripStandaloneUrls(line);
+    if (!cleaned || isGenericArticleTitle(cleaned)) continue;
+    const chars = Array.from(cleaned);
+    return chars.length > maxLen ? `${chars.slice(0, maxLen - 3).join("")}...` : cleaned;
+  }
+  return "";
+}
+
+/**
+ * FxTwitter X Article 标题解析唯一实现（Web 后端与扩展 BYOK 共用）：
+ * 1) 优先使用 article.title（去除控制字符并折叠换行/空白，拒绝裸链接占位）；
+ * 2) 依次回退到正文 blocks 首行、preview_text 首行、fallbackText（剥离 t.co 链接）；
+ * 3) 全部缺失时兜底「无标题 X 长文」。
+ */
+export function resolveFxArticleTitle(
+  article: FxArticleTitleInput | null | undefined,
+  fallbackText?: string
+): string {
+  const explicit = sanitizeShortText(article?.title, 200);
+  if (explicit && !isBareUrlText(explicit)) {
+    return explicit;
+  }
+
+  const blocks = article?.content?.blocks;
+  if (Array.isArray(blocks)) {
+    for (const block of blocks) {
+      if (typeof block?.text !== "string") continue;
+      const line = firstMeaningfulLine(block.text, 90);
+      if (line) return line;
+    }
+  }
+
+  if (typeof article?.preview_text === "string") {
+    const fromPreview = firstMeaningfulLine(article.preview_text, 90);
+    if (fromPreview) return fromPreview;
+  }
+
+  const fromFallback = firstMeaningfulLine(fallbackText, 90);
+  if (fromFallback) return fromFallback;
+
+  return "无标题 X 长文";
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -1,3 +1,7 @@
+import {
+  isGenericArticleTitle,
+  stripStandaloneUrls,
+} from "../../web/src/shared/scoring";
 import { buildCanonicalTweetUrl } from "./security";
 import type {
   ExtensionSettings,
@@ -39,6 +43,8 @@ interface ResolvedStyle {
   transform: string;
   contentVisibility: string;
   fontSize: string;
+  textOverflow: string;
+  webkitLineClamp: string;
 }
 
 const STYLE_PROPS: Array<[keyof ResolvedStyle, string]> = [
@@ -53,6 +59,8 @@ const STYLE_PROPS: Array<[keyof ResolvedStyle, string]> = [
   ["transform", "transform"],
   ["contentVisibility", "content-visibility"],
   ["fontSize", "font-size"],
+  ["textOverflow", "text-overflow"],
+  ["webkitLineClamp", "-webkit-line-clamp"],
 ];
 
 function readComputedStyle(node: Element): Partial<CSSStyleDeclaration> | null {
@@ -377,11 +385,31 @@ interface TextRangeLike {
 
 /** Sub-pixel tolerance when checking that a line box lies inside the clip box. */
 const TEXT_CONTAIN_EPSILON_PX = 1;
+/**
+ * CJK font glyph ascent/descent boxes (e.g. PingFang SC on macOS Chrome) can
+ * protrude 1.5–4px beyond React Native Web's tight `line-height` + `overflow: hidden`
+ * wrapper while the line itself is 100% visible. Allow up to min(4px, 20% of line
+ * height) vertically while keeping strict horizontal bounds and rejecting any
+ * actually clipped or off-screen line.
+ */
+const MAX_VERTICAL_FONT_METRIC_EPSILON_PX = 4;
 
-function boxContainedIn(inner: Box, outer: Box): boolean {
+function verticalContainEpsilon(lineHeight: number): number {
+  if (!Number.isFinite(lineHeight) || lineHeight <= 0) return TEXT_CONTAIN_EPSILON_PX;
+  return Math.max(
+    TEXT_CONTAIN_EPSILON_PX,
+    Math.min(MAX_VERTICAL_FONT_METRIC_EPSILON_PX, lineHeight * 0.2)
+  );
+}
+
+function boxContainedIn(
+  inner: Box,
+  outer: Box,
+  verticalEps = verticalContainEpsilon(inner.bottom - inner.top)
+): boolean {
   return (
-    inner.top >= outer.top - TEXT_CONTAIN_EPSILON_PX &&
-    inner.bottom <= outer.bottom + TEXT_CONTAIN_EPSILON_PX &&
+    inner.top >= outer.top - verticalEps &&
+    inner.bottom <= outer.bottom + verticalEps &&
     inner.left >= outer.left - TEXT_CONTAIN_EPSILON_PX &&
     inner.right <= outer.right + TEXT_CONTAIN_EPSILON_PX
   );
@@ -428,7 +456,12 @@ function isTextNodeVisible(node: Node, clipBox: Box | null): boolean {
     // Every non-zero line box must be fully inside the visible clip box.
     if (!lineBoxes.every((b) => boxContainedIn(b, clipBox))) return false;
     // The overall bounding box (if measurable) must also be inside it.
-    if (boundingNonEmpty && !boxContainedIn(bounding!, clipBox)) return false;
+    if (boundingNonEmpty) {
+      const maxLineHeight = Math.max(...lineBoxes.map((b) => b.height));
+      if (!boxContainedIn(bounding!, clipBox, verticalContainEpsilon(maxLineHeight))) {
+        return false;
+      }
+    }
     return true;
   } finally {
     range.detach?.();
@@ -520,12 +553,27 @@ export function extractVisibleText(root: Element | null | undefined): string {
   return walkNode(root, rootClip, true);
 }
 
+function isSelfTextTruncated(style: ResolvedStyle): boolean {
+  if (style.textOverflow === "ellipsis") return true;
+  if (style.webkitLineClamp && style.webkitLineClamp !== "none") {
+    const clamp = Number.parseInt(style.webkitLineClamp, 10);
+    if (Number.isFinite(clamp) && clamp >= 1) return true;
+  }
+  return false;
+}
+
 function clipForChildren(
   el: Element,
   region: Box,
   parentClip: Box,
   style: ResolvedStyle = resolveStyle(el)
 ): Box {
+  // Elements intentionally truncating visible headings/titles via CSS
+  // text-overflow: ellipsis or -webkit-line-clamp keep the outer parentClip
+  // (viewport ∩ outer scroll/overflow ancestors) so clamped tail lines in
+  // Range.getClientRects() do not wipe out the entire visible title, while
+  // off-screen or ancestor-clipped elements are still rejected.
+  if (isSelfTextTruncated(style)) return parentClip;
   // Overflow-clipping containers restrict their descendants to their own box;
   // otherwise descendants may overflow, so keep the parent clip.
   return clipsOverflow(style) ? region : parentClip;
@@ -533,10 +581,12 @@ function clipForChildren(
 
 const ARTICLE_SELECTORS = [
   '[data-testid="article-cover"]',
+  '[data-testid="article-cover-image"]',
   '[data-testid="twitterArticleReadView"]',
   '[data-testid="twitterArticleRichTextView"]',
   '[data-testid="twitter-article-title"]',
   '[data-testid="article-title"]',
+  '[data-testid="article-card-title"]',
   'a[href*="/i/article"]',
   'a[href*="/article/"]',
   'a[href*="/articles/"]',
@@ -545,8 +595,50 @@ const ARTICLE_SELECTORS = [
 const ARTICLE_TITLE_SELECTORS = [
   '[data-testid="twitter-article-title"]',
   '[data-testid="article-title"]',
+  '[data-testid="article-card-title"]',
   '[data-testid="twitterArticleReadView"] h1',
+  '[data-testid="twitterArticleReadView"] [role="heading"]',
+  "h1",
 ];
+
+const ARTICLE_CARD_CONTAINER_SELECTORS = [
+  '[data-testid="twitterArticleReadView"]',
+  '[data-testid="card.layoutLarge.detail"]',
+  '[data-testid="card.layoutSmall.detail"]',
+  '[data-testid="card.wrapper"]',
+];
+
+const ARTICLE_ANCHOR_SELECTORS = [
+  'a[href*="/i/article"]',
+  'a[href*="/article/"]',
+  'a[href*="/articles/"]',
+].join(", ");
+
+const ARTICLE_COVER_SELECTORS = [
+  '[data-testid="article-cover"]',
+  '[data-testid="article-cover-image"]',
+].join(", ");
+
+const ACTION_BAR_CHILD_SELECTOR = [
+  '[data-testid="reply"]',
+  '[data-testid="retweet"]',
+  '[data-testid="unretweet"]',
+  '[data-testid="like"]',
+  '[data-testid="unlike"]',
+  '[data-testid="bookmark"]',
+  '[data-testid="removeBookmark"]',
+].join(", ");
+
+const NON_TITLE_CONTAINER_TESTIDS = new Set([
+  "User-Name",
+  "User-Names",
+  "tweetText",
+  "twitterArticleRichTextView",
+]);
+
+const PURE_HANDLE_REGEX = /^@[A-Za-z0-9_]{1,40}$/;
+const PURE_COUNT_OR_TIME_REGEX =
+  /^(?:·|•|\d+(?:[.,]\d+)?\s*[KkMmWw万千]?|\d+\s*(?:s|m|h|d|秒|分|分钟|小时|天))$/;
 
 const X_ARTICLE_PATH_REGEX =
   /^\/(?:i\/articles?(?:\/|$|[?#])|[A-Za-z0-9_]{1,30}\/articles?\/)/i;
@@ -893,6 +985,217 @@ export function detectLongFormArticleNode(article: Element): {
   return { isCandidate: true, kind: "article", tweetId };
 }
 
+function isNonTitleElement(el: Element): boolean {
+  const tag = (el.tagName || "").toUpperCase();
+  if (tag === "TIME" || tag === "BUTTON" || tag === "NAV" || tag === "FOOTER") {
+    return true;
+  }
+  const role = (el.getAttribute("role") || "").toLowerCase();
+  if (role === "group" || role === "button") return true;
+  const testId = el.getAttribute("data-testid") || "";
+  if (NON_TITLE_CONTAINER_TESTIDS.has(testId)) return true;
+  if (typeof el.className === "string" && el.className.includes("x-worthread-inline-bar")) {
+    return true;
+  }
+  return false;
+}
+
+function isUsableArticleTitle(raw: string): boolean {
+  if (!raw) return false;
+  if (isGenericArticleTitle(raw)) return false;
+  if (PURE_HANDLE_REGEX.test(raw)) return false;
+  if (PURE_COUNT_OR_TIME_REGEX.test(raw)) return false;
+  return true;
+}
+
+function normalizeCandidateTitle(raw: string, maxLen: number): string {
+  const cleaned = stripStandaloneUrls(raw);
+  const normalized = normalizeCollapsedText(cleaned, maxLen);
+  return isUsableArticleTitle(normalized) ? normalized : "";
+}
+
+function hasChildMatching(el: Element, selector: string): boolean {
+  if (typeof el.querySelector !== "function") return false;
+  return el.querySelector(selector) !== null;
+}
+
+function extractTitleFromArticleContainer(
+  container: Element,
+  article: Element
+): string {
+  if (typeof container.querySelectorAll === "function") {
+    // Pass 1: atomic heading / dir="auto" text blocks (skips outer wrappers that
+    // concatenate "Article" badge + title + preview paragraph into one string).
+    const atomicCandidates = Array.from(
+      container.querySelectorAll('h1, h2, h3, [role="heading"], [dir="auto"]')
+    );
+    for (const node of atomicCandidates) {
+      if (isNonTitleElement(node)) continue;
+      if (isInsideAncestorMatch(node, article, isQuotedContainer)) continue;
+      if (isInsideAncestorMatch(node, container, isNonTitleElement)) continue;
+      if (hasChildMatching(node, 'h1, h2, h3, [role="heading"], [dir="auto"]')) continue;
+      if (!isNodeActuallyVisible(node)) continue;
+      const title = normalizeCandidateTitle(extractVisibleText(node), 140);
+      if (title) return title;
+    }
+
+    // Pass 2: atomic leaf span/div/p elements inside the card container.
+    const leafCandidates = Array.from(container.querySelectorAll("span, div, p"));
+    for (const node of leafCandidates) {
+      if (isNonTitleElement(node)) continue;
+      if (isInsideAncestorMatch(node, article, isQuotedContainer)) continue;
+      if (isInsideAncestorMatch(node, container, isNonTitleElement)) continue;
+      if (hasChildMatching(node, "div, p, h1, h2, h3")) continue;
+      if (!isNodeActuallyVisible(node)) continue;
+      const title = normalizeCandidateTitle(extractVisibleText(node), 140);
+      if (title) return title;
+    }
+  }
+
+  // Pass 3: container's own visible text (stripping leading "Article"/"文章" badge if present).
+  if (isNodeActuallyVisible(container)) {
+    const raw = extractVisibleText(container).replace(
+      /^\s*(?:X\s+Article|Article|文章|长文)\s+/i,
+      ""
+    );
+    const title = normalizeCandidateTitle(raw, 140);
+    if (title) return title;
+  }
+
+  return "";
+}
+
+function findPrimaryArticleCardContainers(article: Element): Element[] {
+  const containers: Element[] = [];
+  const seen = new Set<Element>();
+  const add = (el: Element | null) => {
+    if (!el || el === article || seen.has(el)) return;
+    if (isInsideAncestorMatch(el, article, isQuotedContainer)) return;
+    if (!isNodeActuallyVisible(el)) return;
+    seen.add(el);
+    containers.push(el);
+  };
+
+  for (const selector of ARTICLE_CARD_CONTAINER_SELECTORS) {
+    for (const el of Array.from(article.querySelectorAll(selector))) {
+      add(el);
+    }
+  }
+
+  for (const anchor of Array.from(article.querySelectorAll(ARTICLE_ANCHOR_SELECTORS))) {
+    if (isPrimaryArticleMarker(anchor, article)) {
+      add(anchor);
+    }
+  }
+
+  // Enclosing card wrapper around article-cover / article-cover-image (never climbing to article itself
+  // or absorbing User-Name / tweetText).
+  for (const cover of Array.from(article.querySelectorAll(ARTICLE_COVER_SELECTORS))) {
+    if (isInsideAncestorMatch(cover, article, isQuotedContainer)) continue;
+    if (!isNodeActuallyVisible(cover)) continue;
+    let cur: Element | null = cover.parentElement;
+    for (let depth = 0; depth < 3 && cur && cur !== article; depth += 1) {
+      if (
+        hasChildMatching(
+          cur,
+          '[data-testid="User-Name"], [data-testid="User-Names"], [data-testid="tweetText"]'
+        )
+      ) {
+        break;
+      }
+      add(cur);
+      const tag = (cur.tagName || "").toUpperCase();
+      const role = (cur.getAttribute("role") || "").toLowerCase();
+      if (tag === "A" || role === "link") break;
+      cur = cur.parentElement;
+    }
+  }
+
+  return containers;
+}
+
+/**
+ * Single-responsibility pure extractor for a primary X Article title on both
+ * detail pages and feed preview cards. Never reads hidden/off-screen or quoted
+ * titles, and never returns a bare t.co / x.com URL as a title.
+ */
+export function extractPrimaryArticleTitle(article: Element): string {
+  // 1. Explicit X Article title selectors (detail page & feed cards)
+  for (const selector of ARTICLE_TITLE_SELECTORS) {
+    const titleEls = Array.from(article.querySelectorAll(selector));
+    for (const titleEl of titleEls) {
+      if (isInsideAncestorMatch(titleEl, article, isQuotedContainer)) continue;
+      if (isInsideAncestorMatch(titleEl, article, isNonTitleElement)) continue;
+      if (!isNodeActuallyVisible(titleEl)) continue;
+      const candidateTitle = normalizeCandidateTitle(extractVisibleText(titleEl), 140);
+      if (candidateTitle) {
+        return candidateTitle;
+      }
+    }
+  }
+
+  // 2. X Article card / read-view container fallback (handles feed cards without data-testid="article-title")
+  for (const container of findPrimaryArticleCardContainers(article)) {
+    const cardTitle = extractTitleFromArticleContainer(container, article);
+    if (cardTitle) {
+      return cardTitle;
+    }
+  }
+
+  // 3. Primary tweetText fallback (stripping standalone t.co / article URLs)
+  const tweetTextEl = findPrimaryElement(article, '[data-testid="tweetText"]');
+  if (tweetTextEl) {
+    const excerpt = normalizeCandidateTitle(extractVisibleText(tweetTextEl), 90);
+    if (excerpt) {
+      return excerpt;
+    }
+  }
+
+  return "X 长文";
+}
+
+/**
+ * Resolves the single canonical insertion anchor for an X Article's inline badge bar.
+ * Prefers the primary visible engagement action bar ([role="group"] containing action
+ * controls outside quoted containers), falling back to the first visible non-quoted
+ * [role="group"], or appending directly to the article.
+ */
+export function resolveInlineBarMountPoint(article: Element): {
+  parent: Element;
+  before: Element | null;
+} {
+  let groups: Element[] =
+    typeof article.querySelectorAll === "function"
+      ? Array.from(article.querySelectorAll('[role="group"]'))
+      : [];
+  if (groups.length === 0 && typeof article.querySelector === "function") {
+    const single = article.querySelector('[role="group"]');
+    if (single) groups = [single];
+  }
+
+  let firstVisibleGroup: Element | null = null;
+  for (const group of groups) {
+    if (!group.parentElement) continue;
+    if (isInsideAncestorMatch(group, article, isQuotedContainer)) continue;
+    if (!isNodeActuallyVisible(group)) continue;
+    if (!firstVisibleGroup) {
+      firstVisibleGroup = group;
+    }
+    if (
+      typeof group.querySelector === "function" &&
+      group.querySelector(ACTION_BAR_CHILD_SELECTOR) !== null
+    ) {
+      return { parent: group.parentElement, before: group };
+    }
+  }
+
+  if (firstVisibleGroup && firstVisibleGroup.parentElement) {
+    return { parent: firstVisibleGroup.parentElement, before: firstVisibleGroup };
+  }
+
+  return { parent: article, before: null };
+}
+
 /**
  * Pure local DOM metadata extraction for a detected long-form feed article/post.
  * Zero network calls, zero cookie reads, and ALWAYS constructs canonical x.com URL from tweetId.
@@ -947,35 +1250,7 @@ export function extractFeedArticleMeta(
     authorName = authorHandle ? `@${authorHandle}` : "X 用户";
   }
 
-  // Extract titleOrExcerpt: prioritize visible primary X Article title (skipping quoted containers),
-  // fallback to first ~90 chars of visible primary tweetText.
-  let titleOrExcerpt = "";
-  for (const selector of ARTICLE_TITLE_SELECTORS) {
-    const titleEls = Array.from(article.querySelectorAll(selector));
-    for (const titleEl of titleEls) {
-      if (isInsideAncestorMatch(titleEl, article, isQuotedContainer)) continue;
-      if (!isNodeActuallyVisible(titleEl)) continue;
-      const candidateTitle = normalizeCollapsedText(extractVisibleText(titleEl), 140);
-      if (candidateTitle) {
-        titleOrExcerpt = candidateTitle;
-        break;
-      }
-    }
-    if (titleOrExcerpt) break;
-  }
-
-  if (!titleOrExcerpt) {
-    const tweetTextEl = findPrimaryElement(article, '[data-testid="tweetText"]');
-    const excerpt = normalizeCollapsedText(extractVisibleText(tweetTextEl), 90);
-    if (excerpt) {
-      titleOrExcerpt = excerpt;
-    }
-  }
-
-  if (!titleOrExcerpt) {
-    titleOrExcerpt = "X 长文";
-  }
-
+  const titleOrExcerpt = extractPrimaryArticleTitle(article);
   const metrics = readVisibleDomMetrics(article);
 
   return {
