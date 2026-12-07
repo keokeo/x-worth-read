@@ -153,6 +153,54 @@ describe("v1.2 extension + v1.2 backend", () => {
       validateRatingRecord({ ...wire, breakdown: { ...b, parts: { evidence: 41, density: 34, honesty: 15 } } })
     ).toBeNull();
   });
+
+  it("v1.2.2 extension accepts wire records with metrics_updated_at across single, batch, and rate responses", () => {
+    const refreshedRecord: WebRatingRecord = {
+      ...v2Record(88, splitContent(88), PENALTY_SETS[1]),
+      metrics: {
+        ...BASE.metrics,
+        likes: 980,
+        bookmarks: 640,
+        replies: 42,
+        retweets: 110,
+        views: 45000,
+        bookmark_to_like_ratio: 0.65,
+        reply_to_like_ratio: 0.04,
+        engagement_rate_pct: 3.94,
+      },
+      metrics_updated_at: "2026-12-07T12:30:00.000Z",
+    };
+
+    const wireWithTimestamp = hop(toWireRecord(refreshedRecord));
+    const wireWithNull = hop(toWireRecord({ ...refreshedRecord, metrics_updated_at: null }));
+
+    for (const candidate of [wireWithTimestamp, wireWithNull]) {
+      const validated = validateRatingRecord(candidate);
+      expect(validated).not.toBeNull();
+      expect(validated!.total_score).toBe(refreshedRecord.total_score);
+      expect(validated!.grade).toBe(refreshedRecord.grade);
+      expect(validated!.metrics.likes).toBe(980);
+      expect(validated!.metrics.bookmarks).toBe(640);
+      expect(validated!.metrics.views).toBe(45000);
+
+      const batch = validateBatchRatingsResponse(
+        hop({ ratings: { [refreshedRecord.tweet_id]: candidate } })
+      );
+      expect(batch?.[refreshedRecord.tweet_id]).not.toBeNull();
+      expect(batch?.[refreshedRecord.tweet_id].metrics.bookmarks).toBe(640);
+
+      const rate = validateRateApiResponse(
+        hop({
+          cached: true,
+          rating: candidate,
+          quota: { bypassed: false, limit: 5, remaining: 5 },
+        }),
+        refreshedRecord.tweet_id
+      );
+      expect(rate?.rating.total_score).toBe(refreshedRecord.total_score);
+      expect(rate?.rating.metrics.likes).toBe(980);
+    }
+  });
 });
 
 describe("v1.2 extension + pre-v1.2 backend (before the deploy)", () => {

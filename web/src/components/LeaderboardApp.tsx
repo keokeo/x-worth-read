@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import type { LeaderboardResponse, RateApiResponse } from "@/lib/types";
+import type { Layer1Metrics, LeaderboardResponse, RateApiResponse } from "@/lib/types";
 import { GRADE_SHORT_LABELS as G, WEIGHTS_SUMMARY } from "@/shared/scoring";
 import { RatingCard } from "./RatingCard";
 
@@ -55,6 +55,44 @@ export function LeaderboardApp({
   useEffect(() => {
     void fetchLeaderboard(view, selectedTag, sort);
   }, [view, selectedTag, sort, fetchLeaderboard]);
+
+  const handleMetricsUpdated = useCallback(
+    (tweetId: string, metrics: Layer1Metrics, metricsUpdatedAt: string) => {
+      setData((prev) => {
+        let changed = false;
+        const nextItems = prev.items.map((item) => {
+          if (item.tweet_id !== tweetId) return item;
+          changed = true;
+          return {
+            ...item,
+            metrics,
+            metrics_updated_at: metricsUpdatedAt,
+          };
+        });
+        if (!changed) return prev;
+        if (sort === "bookmarks") {
+          nextItems.sort(
+            (a, b) =>
+              b.metrics.bookmarks - a.metrics.bookmarks ||
+              b.total_score - a.total_score
+          );
+        }
+        return { ...prev, items: nextItems };
+      });
+      setLiveResult((prev) => {
+        if (!prev || prev.rating.tweet_id !== tweetId) return prev;
+        return {
+          ...prev,
+          rating: {
+            ...prev.rating,
+            metrics,
+            metrics_updated_at: metricsUpdatedAt,
+          },
+        };
+      });
+    },
+    [sort]
+  );
 
   async function handleRateSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -209,6 +247,7 @@ export function LeaderboardApp({
                 rating={liveResult.rating}
                 cached={liveResult.cached}
                 highlightNew
+                onMetricsUpdated={handleMetricsUpdated}
               />
             </div>
           )}
@@ -327,7 +366,11 @@ export function LeaderboardApp({
         ) : (
           <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             {data.items.map((item) => (
-              <RatingCard key={item.tweet_id} rating={item} />
+              <RatingCard
+                key={item.tweet_id}
+                rating={item}
+                onMetricsUpdated={handleMetricsUpdated}
+              />
             ))}
           </section>
         )}

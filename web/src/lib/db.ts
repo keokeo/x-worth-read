@@ -4,6 +4,7 @@ import { DatabaseTimeoutError, withTimeout } from "./deadline";
 import { isPersistableRating } from "./layer1";
 import {
   LEGACY_V11_REPLY_FIELDS,
+  mergeUpdatedMetrics,
   normalizePenalties,
   resolveRecordScore,
   SCORING_VERSION,
@@ -16,6 +17,7 @@ import type {
   ModelUsage,
   RatingGrade,
   RatingRecord,
+  RawTweetMetrics,
 } from "./types";
 
 export interface LeaderboardQuery {
@@ -82,14 +84,38 @@ export interface QuotaReservationResult {
   probeLimit: number;
 }
 
+export interface RateLimitBucketParams {
+  quotaKey: string;
+  bucketKey: string;
+  limit: number;
+}
+
+export interface RateLimitBucketResult {
+  allowed: boolean;
+  used: number;
+  limit: number;
+}
+
 export interface StorageBackend {
   getCachedRating(tweetId: string, nowIso?: string): Promise<RatingRecord | null>;
+  getRatingById(tweetId: string): Promise<RatingRecord | null>;
   getRatingsBatch(tweetIds: string[], nowIso?: string): Promise<Record<string, RatingRecord>>;
   saveRating(record: RatingRecord, options?: StorageCallOptions): Promise<void>;
+  updateRatingMetrics(
+    tweetId: string,
+    updatedMetrics: RawTweetMetrics,
+    updatedAtIso: string,
+    options?: StorageCallOptions
+  ): Promise<RatingRecord | null>;
+  listStaleMetricsTweetIds(staleBeforeIso: string, limit: number): Promise<string[]>;
   listLeaderboard(query?: LeaderboardQuery): Promise<LeaderboardResponse>;
   getDailyUsage(quotaKey: string, dayKey: string): Promise<number>;
   getGlobalUpstreamAttempts(dayKey: string): Promise<number>;
   incrementDailyUsage(quotaKey: string, dayKey: string): Promise<number>;
+  consumeRateLimitBucket(
+    params: RateLimitBucketParams,
+    options?: StorageCallOptions
+  ): Promise<RateLimitBucketResult>;
   reserveDailyQuota(
     params: QuotaReservationParams,
     options?: StorageCallOptions
@@ -159,6 +185,8 @@ interface RatingRow {
   reply_sentiment?: string | null;
   rated_at: string;
   expires_at: string;
+  /** v1.2.3+ 新增可空列：互动数最近刷新时间；旧行为 NULL（读出时回退为 rated_at）。 */
+  metrics_updated_at?: string | null;
 }
 
 /**
@@ -234,6 +262,7 @@ function rowToRecord(row: RatingRow): RatingRecord {
     usage: row.usage_json ? (JSON.parse(row.usage_json) as ModelUsage) : null,
     rated_at: row.rated_at,
     expires_at: row.expires_at,
+    metrics_updated_at: row.metrics_updated_at ?? row.rated_at,
   };
 }
 
@@ -245,7 +274,7 @@ const RATING_WRITE_COLUMNS = [
   "tags_json", "verdict", "reply_sentiment", "unique_value",
   "replies_source", "replies_notice", "water_reply_count", "substantive_reply_count",
   "model", "usage_json", "rated_at", "expires_at", "penalties_json", "scoring_version",
-  "content_parts_json",
+  "content_parts_json", "metrics_updated_at",
 ] as const;
 
 function buildRatingUpsertSql(placeholder: (index: number) => string): string {
@@ -273,6 +302,7 @@ function ratingWriteValues(record: RatingRecord, isArticle: boolean | number): u
     record.model, record.usage ? JSON.stringify(record.usage) : null, record.rated_at, record.expires_at,
     serializePenalties(record), SCORING_VERSION,
     record.breakdown.parts ? JSON.stringify(record.breakdown.parts) : null,
+    record.metrics_updated_at ?? record.rated_at,
   ];
 }
 
@@ -447,7 +477,8 @@ export class SqliteStorage implements StorageBackend {
         expires_at TEXT NOT NULL,
         penalties_json TEXT,
         scoring_version INTEGER,
-        content_parts_json TEXT
+        content_parts_json TEXT,
+        metrics_updated_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_ratings_grade_score ON ratings (grade, total_score DESC);
       CREATE INDEX IF NOT EXISTS idx_ratings_rated_at ON ratings (rated_at DESC);
@@ -471,6 +502,9 @@ export class SqliteStorage implements StorageBackend {
     `);
     this.ensureGlobalDailyCountersSchema();
     this.ensureRatingsNullableColumns();
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_ratings_metrics_updated_at ON ratings (metrics_updated_at ASC);`
+    );
   }
 
   /** SQLite 无 ADD COLUMN IF NOT EXISTS：先查表结构，缺列才加（幂等、只加可空列）。 */
@@ -480,6 +514,7 @@ export class SqliteStorage implements StorageBackend {
       ["penalties_json", "TEXT"],
       ["scoring_version", "INTEGER"],
       ["content_parts_json", "TEXT"],
+      ["metrics_updated_at", "TEXT"],
     ] as const) {
       if (!cols.some((c) => c.name === name)) {
         this.db.exec(`ALTER TABLE ratings ADD COLUMN ${name} ${type};`);
@@ -510,6 +545,14 @@ export class SqliteStorage implements StorageBackend {
     return row ? safeRowsToRecords([row], { requireFreshAt: nowIso })[0] ?? null : null;
   }
 
+  async getRatingById(tweetId: string): Promise<RatingRecord | null> {
+    const stmt = this.db.prepare(
+      `SELECT * FROM ratings WHERE tweet_id = ? AND is_article = 1 LIMIT 1`
+    );
+    const row = stmt.get(tweetId) as RatingRow | undefined;
+    return row ? safeRowsToRecords([row])[0] ?? null : null;
+  }
+
   async getRatingsBatch(
     tweetIds: string[],
     _nowIso?: string
@@ -531,6 +574,66 @@ export class SqliteStorage implements StorageBackend {
     this.db
       .prepare(buildRatingUpsertSql(() => "?"))
       .run(...ratingWriteValues(record, record.is_article ? 1 : 0));
+  }
+
+  /**
+   * 原子仅更新公开互动数（metrics_json）与 metrics_updated_at，严禁改动任何评分、
+   * 毒点、判词、正文长度、rated_at、expires_at 等列。
+   */
+  async updateRatingMetrics(
+    tweetId: string,
+    updatedMetrics: RawTweetMetrics,
+    updatedAtIso: string,
+    _options?: StorageCallOptions
+  ): Promise<RatingRecord | null> {
+    const selectStmt = this.db.prepare(
+      `SELECT * FROM ratings WHERE tweet_id = ? AND is_article = 1 LIMIT 1`
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE ratings SET metrics_json = ?, metrics_updated_at = ? WHERE tweet_id = ? AND is_article = 1`
+    );
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = selectStmt.get(tweetId) as RatingRow | undefined;
+      const existing = row ? safeRowsToRecords([row])[0] ?? null : null;
+      if (!existing) {
+        this.db.exec("ROLLBACK");
+        return null;
+      }
+      const merged = mergeUpdatedMetrics(existing.metrics, updatedMetrics);
+      updateStmt.run(JSON.stringify(merged), updatedAtIso, tweetId);
+      this.db.exec("COMMIT");
+      return {
+        ...existing,
+        metrics: merged,
+        metrics_updated_at: updatedAtIso,
+      };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore secondary rollback failure
+      }
+      throw err;
+    }
+  }
+
+  async listStaleMetricsTweetIds(staleBeforeIso: string, limit: number): Promise<string[]> {
+    const safeLimit = Number.isFinite(limit) ? Math.min(50, Math.max(0, Math.floor(limit))) : 0;
+    if (safeLimit === 0) return [];
+    const fetchLimit = Math.min(100, Math.max(safeLimit * 3, safeLimit));
+    const stmt = this.db.prepare(`
+      SELECT * FROM ratings
+      WHERE is_article = 1
+        AND COALESCE(metrics_updated_at, rated_at) <= ?
+      ORDER BY COALESCE(metrics_updated_at, rated_at) ASC, tweet_id ASC
+      LIMIT ?
+    `);
+    const rows = stmt.all(staleBeforeIso, fetchLimit) as RatingRow[];
+    return safeRowsToRecords(rows)
+      .slice(0, safeLimit)
+      .map((record) => record.tweet_id);
   }
 
   async listLeaderboard(query: LeaderboardQuery = {}): Promise<LeaderboardResponse> {
@@ -565,6 +668,43 @@ export class SqliteStorage implements StorageBackend {
     `);
     stmt.run(quotaKey, dayKey);
     return this.getDailyUsage(quotaKey, dayKey);
+  }
+
+  async consumeRateLimitBucket(
+    params: RateLimitBucketParams,
+    _options?: StorageCallOptions
+  ): Promise<RateLimitBucketResult> {
+    const limit = Math.max(1, Math.floor(params.limit));
+    const selectStmt = this.db.prepare(
+      `SELECT used_count FROM rate_limits WHERE quota_key = ? AND day_key = ? LIMIT 1`
+    );
+    const upsertStmt = this.db.prepare(`
+      INSERT INTO rate_limits (quota_key, day_key, used_count)
+      VALUES (?, ?, 1)
+      ON CONFLICT(quota_key, day_key) DO UPDATE SET used_count = used_count + 1
+    `);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = selectStmt.get(params.quotaKey, params.bucketKey) as
+        | { used_count: number }
+        | undefined;
+      const used = row ? Number(row.used_count) : 0;
+      if (used >= limit) {
+        this.db.exec("ROLLBACK");
+        return { allowed: false, used, limit };
+      }
+      upsertStmt.run(params.quotaKey, params.bucketKey);
+      this.db.exec("COMMIT");
+      return { allowed: true, used: used + 1, limit };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore secondary rollback failure
+      }
+      throw err;
+    }
   }
 
   /**
@@ -810,12 +950,15 @@ const PG_SCHEMA_SQL = `
     expires_at TEXT NOT NULL,
     penalties_json TEXT,
     scoring_version INTEGER,
-    content_parts_json TEXT
+    content_parts_json TEXT,
+    metrics_updated_at TEXT
   );
   ALTER TABLE ratings ADD COLUMN IF NOT EXISTS penalties_json TEXT;
   ALTER TABLE ratings ADD COLUMN IF NOT EXISTS scoring_version INTEGER;
   ALTER TABLE ratings ADD COLUMN IF NOT EXISTS content_parts_json TEXT;
+  ALTER TABLE ratings ADD COLUMN IF NOT EXISTS metrics_updated_at TEXT;
   CREATE INDEX IF NOT EXISTS idx_ratings_expires_at ON ratings (expires_at);
+  CREATE INDEX IF NOT EXISTS idx_ratings_metrics_updated_at ON ratings (metrics_updated_at ASC);
   CREATE TABLE IF NOT EXISTS rate_limits (
     quota_key TEXT NOT NULL,
     day_key TEXT NOT NULL,
@@ -1094,6 +1237,15 @@ export class PostgresStorage implements StorageBackend {
       : null;
   }
 
+  async getRatingById(tweetId: string): Promise<RatingRecord | null> {
+    const res = await this.q<RatingRow>(
+      "getRatingById",
+      `SELECT * FROM ratings WHERE tweet_id = $1 AND is_article = TRUE LIMIT 1`,
+      [tweetId]
+    );
+    return res.rows[0] ? safeRowsToRecords([res.rows[0]])[0] ?? null : null;
+  }
+
   async getRatingsBatch(
     tweetIds: string[],
     _nowIso?: string
@@ -1126,6 +1278,64 @@ export class PostgresStorage implements StorageBackend {
       options.timeoutMs
     );
     this.invalidateLeaderboardSnapshot();
+  }
+
+  async updateRatingMetrics(
+    tweetId: string,
+    updatedMetrics: RawTweetMetrics,
+    updatedAtIso: string,
+    options: StorageCallOptions = {}
+  ): Promise<RatingRecord | null> {
+    const updated = await this.tx<RatingRecord | null>(
+      "updateRatingMetrics",
+      async (query) => {
+        const res = await query<RatingRow>(
+          `SELECT * FROM ratings WHERE tweet_id = $1 AND is_article = TRUE LIMIT 1 FOR UPDATE`,
+          [tweetId]
+        );
+        const existing = res.rows[0] ? safeRowsToRecords([res.rows[0]])[0] ?? null : null;
+        if (!existing) {
+          await query("ROLLBACK");
+          return null;
+        }
+        const merged = mergeUpdatedMetrics(existing.metrics, updatedMetrics);
+        await query(
+          `UPDATE ratings SET metrics_json = $1, metrics_updated_at = $2 WHERE tweet_id = $3 AND is_article = TRUE`,
+          [JSON.stringify(merged), updatedAtIso, tweetId]
+        );
+        await query("COMMIT");
+        return {
+          ...existing,
+          metrics: merged,
+          metrics_updated_at: updatedAtIso,
+        };
+      },
+      options.timeoutMs
+    );
+    if (updated) {
+      this.invalidateLeaderboardSnapshot();
+    }
+    return updated;
+  }
+
+  async listStaleMetricsTweetIds(staleBeforeIso: string, limit: number): Promise<string[]> {
+    const safeLimit = Number.isFinite(limit) ? Math.min(50, Math.max(0, Math.floor(limit))) : 0;
+    if (safeLimit === 0) return [];
+    const fetchLimit = Math.min(100, Math.max(safeLimit * 3, safeLimit));
+    const res = await this.q<RatingRow>(
+      "listStaleMetricsTweetIds",
+      `
+      SELECT * FROM ratings
+      WHERE is_article = TRUE
+        AND COALESCE(metrics_updated_at, rated_at) <= $1
+      ORDER BY COALESCE(metrics_updated_at, rated_at) ASC, tweet_id ASC
+      LIMIT $2
+      `,
+      [staleBeforeIso, fetchLimit]
+    );
+    return safeRowsToRecords(res.rows)
+      .slice(0, safeLimit)
+      .map((record) => record.tweet_id);
   }
 
   async listLeaderboard(query: LeaderboardQuery = {}): Promise<LeaderboardResponse> {
@@ -1163,6 +1373,38 @@ export class PostgresStorage implements StorageBackend {
       [quotaKey, dayKey]
     );
     return Number(res.rows[0]?.used_count ?? 1);
+  }
+
+  async consumeRateLimitBucket(
+    params: RateLimitBucketParams,
+    options: StorageCallOptions = {}
+  ): Promise<RateLimitBucketResult> {
+    const limit = Math.max(1, Math.floor(params.limit));
+    return this.tx(
+      "consumeRateLimitBucket",
+      async (query) => {
+        await query(
+          `INSERT INTO rate_limits (quota_key, day_key, used_count) VALUES ($1, $2, 0) ON CONFLICT (quota_key, day_key) DO NOTHING`,
+          [params.quotaKey, params.bucketKey]
+        );
+        const locked = await query<{ used_count: number }>(
+          `SELECT used_count FROM rate_limits WHERE quota_key = $1 AND day_key = $2 FOR UPDATE`,
+          [params.quotaKey, params.bucketKey]
+        );
+        const used = Number(locked.rows[0]?.used_count ?? 0);
+        if (used >= limit) {
+          await query("ROLLBACK");
+          return { allowed: false, used, limit };
+        }
+        await query(
+          `UPDATE rate_limits SET used_count = used_count + 1 WHERE quota_key = $1 AND day_key = $2`,
+          [params.quotaKey, params.bucketKey]
+        );
+        await query("COMMIT");
+        return { allowed: true, used: used + 1, limit };
+      },
+      options.timeoutMs
+    );
   }
 
   async reserveDailyQuota(

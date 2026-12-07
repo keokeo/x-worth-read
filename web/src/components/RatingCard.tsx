@@ -1,7 +1,12 @@
 "use client";
 
-import { useState } from "react";
-import type { RatingGrade, RatingRecord } from "@/lib/types";
+import { useEffect, useRef, useState } from "react";
+import type {
+  Layer1Metrics,
+  MetricsRefreshApiResponse,
+  RatingGrade,
+  RatingRecord,
+} from "@/lib/types";
 import {
   ACTION_LABELS,
   breakdownBars,
@@ -58,16 +63,92 @@ function formatCharLen(len: number): string {
   return `${len}字`;
 }
 
+export function formatRelativeUpdatedTime(iso: string, nowMs = Date.now()): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffMs = nowMs - ts;
+  if (diffMs < 60_000) return "刚刚";
+  if (diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)} 分钟前`;
+  if (diffMs < 86_400_000) return `${Math.floor(diffMs / 3_600_000)} 小时前`;
+  if (diffMs < 30 * 86_400_000) return `${Math.floor(diffMs / 86_400_000)} 天前`;
+  return iso.slice(0, 10);
+}
+
 export function RatingCard({
   rating,
   cached,
   highlightNew,
+  onMetricsUpdated,
 }: {
   rating: RatingRecord;
   cached?: boolean;
   highlightNew?: boolean;
+  onMetricsUpdated?: (
+    tweetId: string,
+    metrics: Layer1Metrics,
+    metricsUpdatedAt: string
+  ) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [refreshFeedback, setRefreshFeedback] = useState<{
+    tone: "success" | "muted" | "error";
+    text: string;
+  } | null>(null);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const interval = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => {
+      clearInterval(interval);
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
+
+  const showFeedback = (tone: "success" | "muted" | "error", text: string) => {
+    setRefreshFeedback({ tone, text });
+    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = setTimeout(() => {
+      setRefreshFeedback(null);
+    }, 4500);
+  };
+
+  const handleRefreshMetrics = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const res = await fetch("/api/metrics/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tweetId: rating.tweet_id }),
+      });
+      const json = (await res.json()) as Partial<MetricsRefreshApiResponse> & {
+        message?: string;
+      };
+      if (!res.ok) {
+        showFeedback("error", json.message || "热度刷新失败，请稍后重试");
+        return;
+      }
+      if (json.metrics && json.metrics_updated_at) {
+        onMetricsUpdated?.(rating.tweet_id, json.metrics, json.metrics_updated_at);
+        setNowMs(Date.now());
+      }
+      if (json.refreshed) {
+        showFeedback("success", "热度已更新");
+      } else {
+        const mins = Math.max(1, Math.ceil((json.cooldown_remaining_sec ?? 60) / 60));
+        showFeedback("muted", `刚刚更新过，约 ${mins} 分钟后可再刷`);
+      }
+    } catch {
+      showFeedback("error", "网络异常，暂无法刷新热度");
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const effectiveMetricsUpdatedAt = rating.metrics_updated_at || rating.rated_at;
+  const relativeUpdatedText = formatRelativeUpdatedTime(effectiveMetricsUpdatedAt, nowMs);
   const style = GRADE_STYLE[rating.grade] ?? GRADE_STYLE.B;
   const actionLabel = ACTION_LABELS[rating.grade] ?? ACTION_LABELS.B;
   // Legacy cached rows have no penalties → null → no strip (never fake "0 毒点").
@@ -174,16 +255,54 @@ export function RatingCard({
           </a>
         </h3>
 
-        {/* Meta strip: read time + public counts (display only, never scored) */}
-        <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-[11.5px] font-semibold text-[#475569]">
-          <span>
-            约 <b className="text-[#0F172A]">{rating.estimated_read_mins} 分钟</b>(
-            {formatCharLen(rating.char_len)})
-          </span>
-          <span title="公开数据仅供参考，不参与评分">
-            赞 <b className="text-[#0F172A]">{formatCompactNumber(rating.metrics.likes)}</b> · 藏{" "}
-            <b className="text-[#0F172A]">{formatCompactNumber(rating.metrics.bookmarks)}</b>
-          </span>
+        {/* Meta strip: read time + public counts + freshness/refresh (display only, never scored) */}
+        <div className="mb-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-[11.5px] font-semibold text-[#475569]">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span>
+                约 <b className="text-[#0F172A]">{rating.estimated_read_mins} 分钟</b>(
+                {formatCharLen(rating.char_len)})
+              </span>
+              <span title="公开数据仅供参考，不参与评分">
+                赞 <b className="text-[#0F172A]">{formatCompactNumber(rating.metrics.likes)}</b> · 藏{" "}
+                <b className="text-[#0F172A]">{formatCompactNumber(rating.metrics.bookmarks)}</b> · 览{" "}
+                <b className="text-[#0F172A]">{formatCompactNumber(rating.metrics.views)}</b>
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-[11px] font-medium text-[#64748B]">
+              {relativeUpdatedText && (
+                <span
+                  suppressHydrationWarning
+                  title={`热度更新时间：${effectiveMetricsUpdatedAt}`}
+                >
+                  热度更新于 {relativeUpdatedText}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={handleRefreshMetrics}
+                disabled={refreshing}
+                className="cursor-pointer rounded-md border border-[#CBD5E1] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#475569] transition hover:border-[#94A3B8] hover:text-[#0F172A] disabled:cursor-not-allowed disabled:opacity-60"
+                title="拉取最新点赞、收藏与浏览数（不改评分）"
+              >
+                {refreshing ? "刷新中..." : "刷新热度"}
+              </button>
+            </div>
+          </div>
+          {refreshFeedback && (
+            <div
+              role="status"
+              className={`mt-1 text-[11px] font-semibold ${
+                refreshFeedback.tone === "success"
+                  ? "text-[#059669]"
+                  : refreshFeedback.tone === "error"
+                    ? "text-[#DC2626]"
+                    : "text-[#64748B]"
+              }`}
+            >
+              {refreshFeedback.text}
+            </div>
+          )}
         </div>
 
         {/* Structured Verdict Rows */}
@@ -235,7 +354,8 @@ export function RatingCard({
             <div className="mt-2 border-t border-[#E2E8F0] pt-2 text-[11px] text-[#64748B]">
               <div>
                 Tweet ID：{rating.tweet_id} · 引擎：{rating.model} · 评级时间：
-                {new Date(rating.rated_at).toLocaleString("zh-CN")}
+                {new Date(rating.rated_at).toLocaleString("zh-CN")} · 热度更新：
+                {new Date(effectiveMetricsUpdatedAt).toLocaleString("zh-CN")}
               </div>
             </div>
           </div>

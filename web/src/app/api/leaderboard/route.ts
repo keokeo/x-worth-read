@@ -5,10 +5,12 @@ import {
 } from "@/lib/api-error";
 import { corsJson, corsOptions, guardApiRequest } from "@/lib/cors";
 import { getStorage, type LeaderboardQuery } from "@/lib/db";
+import { scheduleBackgroundMetricsRefresh } from "@/lib/metrics-refresh";
 import { toWireRecord } from "@/lib/wire";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 30;
 
 const ALLOWED_VIEWS = new Set(["good", "avoid", "all", "S", "A", "B", "C"]);
 const ALLOWED_SORTS = new Set(["score", "latest", "bookmarks"]);
@@ -49,6 +51,10 @@ export async function GET(request: Request) {
   try {
     const storage = getStorage();
     const data = await storage.listLeaderboard(query);
+    scheduleBackgroundMetricsRefresh({
+      storage,
+      totalRated: data.stats.total_rated,
+    });
     return corsJson(
       request,
       { ...data, items: data.items.map(toWireRecord) },

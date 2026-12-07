@@ -72,6 +72,17 @@ export interface RatingRecord {
   usage: ModelUsage | null;
   rated_at: string;
   expires_at: string;
+  /** 互动数最近一次刷新时间（ISO）；历史未刷新记录回退为 rated_at。 */
+  metrics_updated_at?: string | null;
+}
+
+export interface MetricsRefreshApiResponse {
+  tweet_id: string;
+  refreshed: boolean;
+  reason?: "cooldown" | "deduped";
+  cooldown_remaining_sec?: number;
+  metrics: Layer1Metrics;
+  metrics_updated_at: string;
 }
 
 /**

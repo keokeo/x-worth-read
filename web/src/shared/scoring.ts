@@ -614,8 +614,13 @@ export function toSafeCount(value: unknown): number {
   return Math.floor(n);
 }
 
-export function computeLayer1Metrics(content: string, raw: RawMetricsInput): Layer1Metrics {
-  const charLen = content.trim().length;
+/**
+ * 仅更新公开互动计数及其派生比率，原样保留正文长度与阅读时长（用于互动数刷新，绝不影响评分）。
+ */
+export function mergeUpdatedMetrics(
+  existing: Pick<Layer1Metrics, "char_len" | "estimated_read_mins">,
+  raw: RawMetricsInput
+): Layer1Metrics {
   const likes = toSafeCount(raw.likes);
   const bookmarks = toSafeCount(raw.bookmarks);
   const replies = toSafeCount(raw.replies);
@@ -627,13 +632,24 @@ export function computeLayer1Metrics(content: string, raw: RawMetricsInput): Lay
     replies,
     retweets,
     views,
-    char_len: charLen,
-    estimated_read_mins: Math.max(1, Math.round(charLen / 550)),
+    char_len: existing.char_len,
+    estimated_read_mins: existing.estimated_read_mins,
     bookmark_to_like_ratio: likes > 0 ? round2(bookmarks / likes) : 0,
     reply_to_like_ratio: likes > 0 ? round2(replies / likes) : 0,
     engagement_rate_pct:
       views > 0 ? round2(((likes + bookmarks + replies + retweets) / views) * 100) : 0,
   };
+}
+
+export function computeLayer1Metrics(content: string, raw: RawMetricsInput): Layer1Metrics {
+  const charLen = content.trim().length;
+  return mergeUpdatedMetrics(
+    {
+      char_len: charLen,
+      estimated_read_mins: Math.max(1, Math.round(charLen / 550)),
+    },
+    raw
+  );
 }
 
 /** >6000 字按 head 3000 + mid 1500 + tail 1500 截断，控制单篇成本。 */
