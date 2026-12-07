@@ -28,7 +28,7 @@ import {
 
 export const BYOK_SECRETS_KEY = "x_worthread_byok_secrets";
 const TWEET_ID_REGEX = /^\d{15,22}$/;
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const TRUSTED_STORAGE_UNAVAILABLE_MESSAGE =
   "当前浏览器不支持将 chrome.storage.local 锁定为 TRUSTED_CONTEXTS，已拒绝写入本地 API Key";

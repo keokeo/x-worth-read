@@ -25,8 +25,9 @@ export interface LeaderboardQuery {
   limit?: number;
   offset?: number;
   /**
-   * Expiry threshold (ISO). Rows with `expires_at <= nowIso` are NEVER returned on
-   * the public leaderboard (nor counted in its stats). Defaults to the current time.
+   * @deprecated Retained for backwards-compatible caller signatures; public
+   * leaderboard rows are no longer hidden after `expires_at` (TTL only governs
+   * `/api/rate` re-rating cache hits).
    */
   nowIso?: string;
 }
@@ -275,21 +276,22 @@ function ratingWriteValues(record: RatingRecord, isArticle: boolean | number): u
   ];
 }
 
-/** Public read guard: hides expired rows, non-X-Article legacy rows, and incomplete/default C-0 rows. */
-function isPubliclyServable(record: RatingRecord, nowIso: string): boolean {
-  return (
-    record.is_article === true &&
-    record.expires_at > nowIso &&
-    isPersistableRating(record)
-  );
+/** Public read guard: hides non-X-Article legacy rows and incomplete/default C-0 rows. */
+function isPubliclyServable(record: RatingRecord): boolean {
+  return record.is_article === true && isPersistableRating(record);
 }
 
-function safeRowsToRecords(rows: RatingRow[], nowIso: string): RatingRecord[] {
+function safeRowsToRecords(
+  rows: RatingRow[],
+  options: { requireFreshAt?: string } = {}
+): RatingRecord[] {
   const out: RatingRecord[] = [];
   for (const row of rows) {
     try {
       const record = rowToRecord(row);
-      if (isPubliclyServable(record, nowIso)) out.push(record);
+      if (!isPubliclyServable(record)) continue;
+      if (options.requireFreshAt && record.expires_at <= options.requireFreshAt) continue;
+      out.push(record);
     } catch {
       // Corrupted JSON columns are never served.
     }
@@ -301,10 +303,10 @@ export function computeLeaderboardResponse(
   rawRecords: RatingRecord[],
   query: LeaderboardQuery = {}
 ): LeaderboardResponse {
-  const nowIso = query.nowIso ?? new Date().toISOString();
-  // Defence in depth: even if a backend query forgot the expiry predicate, expired
-  // rows never reach the public leaderboard items, totals, tag cloud or stats.
-  const allRecords = rawRecords.filter((r) => isPubliclyServable(r, nowIso));
+  // Defence in depth: non-X-Article rows and incomplete/default C-0 rows never
+  // reach the public leaderboard items, totals, tag cloud or stats, while valid
+  // historical articles remain visible beyond their /api/rate cache TTL.
+  const allRecords = rawRecords.filter((r) => isPubliclyServable(r));
   const stats = {
     total_rated: allRecords.length,
     s_count: 0,
@@ -505,21 +507,21 @@ export class SqliteStorage implements StorageBackend {
       `SELECT * FROM ratings WHERE tweet_id = ? AND expires_at > ? AND is_article = 1 LIMIT 1`
     );
     const row = stmt.get(tweetId, nowIso) as RatingRow | undefined;
-    return row ? safeRowsToRecords([row], nowIso)[0] ?? null : null;
+    return row ? safeRowsToRecords([row], { requireFreshAt: nowIso })[0] ?? null : null;
   }
 
   async getRatingsBatch(
     tweetIds: string[],
-    nowIso = new Date().toISOString()
+    _nowIso?: string
   ): Promise<Record<string, RatingRecord>> {
     if (tweetIds.length === 0) return {};
     const placeholders = tweetIds.map(() => "?").join(", ");
     const stmt = this.db.prepare(
-      `SELECT * FROM ratings WHERE tweet_id IN (${placeholders}) AND expires_at > ? AND is_article = 1`
+      `SELECT * FROM ratings WHERE tweet_id IN (${placeholders}) AND is_article = 1`
     );
-    const rows = stmt.all(...tweetIds, nowIso) as RatingRow[];
+    const rows = stmt.all(...tweetIds) as RatingRow[];
     const map: Record<string, RatingRecord> = {};
-    for (const record of safeRowsToRecords(rows, nowIso)) {
+    for (const record of safeRowsToRecords(rows)) {
       map[record.tweet_id] = record;
     }
     return map;
@@ -532,15 +534,11 @@ export class SqliteStorage implements StorageBackend {
   }
 
   async listLeaderboard(query: LeaderboardQuery = {}): Promise<LeaderboardResponse> {
-    const nowIso = query.nowIso ?? new Date().toISOString();
     const stmt = this.db.prepare(
-      `SELECT * FROM ratings WHERE expires_at > ? AND is_article = 1 ORDER BY total_score DESC, rated_at DESC`
+      `SELECT * FROM ratings WHERE is_article = 1 ORDER BY total_score DESC, rated_at DESC`
     );
-    const rows = stmt.all(nowIso) as RatingRow[];
-    return computeLeaderboardResponse(safeRowsToRecords(rows, nowIso), {
-      ...query,
-      nowIso,
-    });
+    const rows = stmt.all() as RatingRow[];
+    return computeLeaderboardResponse(safeRowsToRecords(rows), query);
   }
 
   async getDailyUsage(quotaKey: string, dayKey: string): Promise<number> {
@@ -905,8 +903,7 @@ export class PostgresStorage implements StorageBackend {
    * The public leaderboard is the most-hit read and used to cost a full table
    * scan + JSON.parse of every row per request; now one Neon round trip serves
    * every request for `leaderboardCacheTtlMs`, concurrent misses share one query
-   * (single-flight), and a local saveRating invalidates it. Expiry is still
-   * re-checked per request in computeLeaderboardResponse.
+   * (single-flight), and a local saveRating invalidates it.
    */
   private leaderboardSnapshot: { at: number; records: RatingRecord[] } | null = null;
   private leaderboardInflight: Promise<RatingRecord[]> | null = null;
@@ -934,7 +931,7 @@ export class PostgresStorage implements StorageBackend {
     this.leaderboardInflight = null;
   }
 
-  private async loadLeaderboardRecords(nowIso: string): Promise<RatingRecord[]> {
+  private async loadLeaderboardRecords(): Promise<RatingRecord[]> {
     const ttl = this.leaderboardCacheTtlMs;
     const snap = this.leaderboardSnapshot;
     if (ttl > 0 && snap && Date.now() - snap.at < ttl) return snap.records;
@@ -942,14 +939,13 @@ export class PostgresStorage implements StorageBackend {
 
     const generation = this.leaderboardGeneration;
     const fetchRows = (async () => {
-      // Expired rows and historical non-X-Article rows are filtered in SQL so they
-      // never reach the public leaderboard or its stats.
+      // Historical non-X-Article rows are filtered in SQL; valid X Articles remain
+      // visible on the public leaderboard permanently beyond their /api/rate TTL.
       const res = await this.q<RatingRow>(
         "listLeaderboard",
-        `SELECT * FROM ratings WHERE expires_at > $1 AND is_article = TRUE ORDER BY total_score DESC, rated_at DESC`,
-        [nowIso]
+        `SELECT * FROM ratings WHERE is_article = TRUE ORDER BY total_score DESC, rated_at DESC`
       );
-      return safeRowsToRecords(res.rows, nowIso);
+      return safeRowsToRecords(res.rows);
     })();
     if (ttl <= 0) return fetchRows;
 
@@ -1093,21 +1089,23 @@ export class PostgresStorage implements StorageBackend {
       `SELECT * FROM ratings WHERE tweet_id = $1 AND expires_at > $2 AND is_article = TRUE LIMIT 1`,
       [tweetId, nowIso]
     );
-    return res.rows[0] ? safeRowsToRecords([res.rows[0]], nowIso)[0] ?? null : null;
+    return res.rows[0]
+      ? safeRowsToRecords([res.rows[0]], { requireFreshAt: nowIso })[0] ?? null
+      : null;
   }
 
   async getRatingsBatch(
     tweetIds: string[],
-    nowIso = new Date().toISOString()
+    _nowIso?: string
   ): Promise<Record<string, RatingRecord>> {
     if (tweetIds.length === 0) return {};
     const res = await this.q<RatingRow>(
       "getRatingsBatch",
-      `SELECT * FROM ratings WHERE tweet_id = ANY($1::text[]) AND expires_at > $2 AND is_article = TRUE`,
-      [tweetIds, nowIso]
+      `SELECT * FROM ratings WHERE tweet_id = ANY($1::text[]) AND is_article = TRUE`,
+      [tweetIds]
     );
     const map: Record<string, RatingRecord> = {};
-    for (const record of safeRowsToRecords(res.rows, nowIso)) {
+    for (const record of safeRowsToRecords(res.rows)) {
       map[record.tweet_id] = record;
     }
     return map;
@@ -1131,9 +1129,8 @@ export class PostgresStorage implements StorageBackend {
   }
 
   async listLeaderboard(query: LeaderboardQuery = {}): Promise<LeaderboardResponse> {
-    const nowIso = query.nowIso ?? new Date().toISOString();
-    const records = await this.loadLeaderboardRecords(nowIso);
-    return computeLeaderboardResponse(records, { ...query, nowIso });
+    const records = await this.loadLeaderboardRecords();
+    return computeLeaderboardResponse(records, query);
   }
 
   async getDailyUsage(quotaKey: string, dayKey: string): Promise<number> {

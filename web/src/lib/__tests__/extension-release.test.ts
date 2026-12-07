@@ -37,12 +37,14 @@ describe("extension release constants", () => {
 describe("<ExtensionDownload />", () => {
   const html = renderToStaticMarkup(createElement(ExtensionDownload));
 
-  it("渲染锚点、主按钮文案与直链", () => {
+  it("渲染锚点、主按钮文案、直链与更新防丢提示", () => {
     expect(html).toContain('id="install-guide"');
     expect(html).toContain(`下载 Chrome 插件 v${EXTENSION_VERSION}`);
     expect(html).toContain(`href="${EXTENSION_DOWNLOAD_URL}"`);
     expect(html).toContain(`href="${EXTENSION_RELEASES_URL}"`);
     expect(html).toContain("chrome://extensions");
+    expect(html).toContain("覆盖原文件夹");
+    expect(html).toContain("移除");
   });
 
   it("所有外链都带 target=_blank 与 noopener noreferrer", () => {

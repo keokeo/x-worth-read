@@ -366,6 +366,30 @@ export async function syncRatingsToQueue(ratings: RatingRecord[]): Promise<void>
   });
 }
 
+function byDiscoveredAtDesc(a: QueueItem, b: QueueItem): number {
+  return Date.parse(b.discoveredAt) - Date.parse(a.discoveredAt);
+}
+
+/**
+ * Enforces MAX_QUEUE_ITEMS while protecting rated articles from being evicted
+ * by feed auto-collection: oldest unrated (pending) items are dropped first;
+ * only when rated items alone exceed the cap are the oldest rated items trimmed.
+ */
+function trimQueueItems(items: QueueItem[], maxItems = MAX_QUEUE_ITEMS): QueueItem[] {
+  if (items.length <= maxItems) {
+    return [...items].sort(byDiscoveredAtDesc);
+  }
+  const rated = items.filter((item) => item.status === "rated").sort(byDiscoveredAtDesc);
+  if (rated.length >= maxItems) {
+    return rated.slice(0, maxItems);
+  }
+  const pending = items
+    .filter((item) => item.status !== "rated")
+    .sort(byDiscoveredAtDesc)
+    .slice(0, maxItems - rated.length);
+  return [...rated, ...pending].sort(byDiscoveredAtDesc);
+}
+
 export async function handleEnqueueFeedArticles(
   rawItems: FeedArticleCandidate[],
   manual = false
@@ -433,9 +457,7 @@ export async function handleEnqueueFeedArticles(
       }
     }
 
-    const sortedItems = Array.from(itemMap.values())
-      .sort((a, b) => Date.parse(b.discoveredAt) - Date.parse(a.discoveredAt))
-      .slice(0, MAX_QUEUE_ITEMS);
+    const sortedItems = trimQueueItems(Array.from(itemMap.values()), MAX_QUEUE_ITEMS);
     const trimmedDismissed = dismissedIds.slice(-MAX_DISMISSED_IDS);
 
     if (mutated) {
@@ -629,6 +651,27 @@ function putInMemoryCache(record: RatingRecord): void {
   });
 }
 
+async function hydrateMissingFromLocalQueue(
+  missingIds: string[],
+  result: Record<string, RatingRecord>
+): Promise<void> {
+  const stillMissing = missingIds.filter(
+    (id) => !Object.prototype.hasOwnProperty.call(result, id)
+  );
+  if (stillMissing.length === 0) return;
+
+  const stillMissingSet = new Set(stillMissing);
+  const state = await readQueueState();
+  for (const item of state.items) {
+    if (!stillMissingSet.has(item.tweetId)) continue;
+    if (item.status !== "rated" || !item.rating) continue;
+    const validated = validateRatingRecord(item.rating);
+    if (!validated || validated.tweet_id !== item.tweetId) continue;
+    putInMemoryCache(validated);
+    result[item.tweetId] = validated;
+  }
+}
+
 export async function handleBatchRatings(
   tweetIds: string[],
   fetchImpl: typeof fetch = fetch
@@ -638,6 +681,7 @@ export async function handleBatchRatings(
   }
 
   const result: Record<string, RatingRecord> = {};
+  const syncableRatings: RatingRecord[] = [];
   const missing: string[] = [];
   const missingSet = new Set<string>();
 
@@ -648,32 +692,38 @@ export async function handleBatchRatings(
     const hit = getFromMemoryCache(id);
     if (hit) {
       result[id] = hit;
+      syncableRatings.push(hit);
     } else if (!missingSet.has(id)) {
       missingSet.add(id);
       missing.push(id);
     }
   }
 
-  const onlyLocalHits = async (): Promise<RuntimeResponse> => {
-    await syncRatingsToQueue(Object.values(result));
+  const finalize = async (checkLocalQueue: boolean): Promise<RuntimeResponse> => {
+    if (syncableRatings.length > 0) {
+      await syncRatingsToQueue(syncableRatings);
+    }
+    if (checkLocalQueue) {
+      await hydrateMissingFromLocalQueue(missing, result);
+    }
     return { ok: true, ratings: result };
   };
 
   if (missing.length === 0) {
-    return onlyLocalHits();
+    return finalize(false);
   }
 
   // Privacy isolation: decide AND issue the public request inside the serialized
   // mode lock. Order: settings -> BYOK status -> final re-check -> fetch.
-  // Fail closed (local memory hits only) whenever BYOK is configured, the BYOK
-  // state cannot be determined, or a mode switch is pending / happened meanwhile.
+  // Fail closed (local memory + local queue hits only) whenever BYOK is configured,
+  // the BYOK state cannot be determined, or a mode switch is pending / happened meanwhile.
   // NOTE: the in-flight fetch is wrapped in an object so the async lock callback
   // does not flatten (await) it — the lock is released as soon as the request has
   // been issued, not when the response arrives.
   // A BYOK key change in progress in this worker: refuse at once (fail closed)
   // instead of queueing behind a possibly slow storage write.
   if (activeByokOps.size > 0) {
-    return onlyLocalHits();
+    return finalize(true);
   }
 
   const issued = await withModeLock(async (): Promise<{ response: Promise<Response> } | null> => {
@@ -722,27 +772,28 @@ export async function handleBatchRatings(
   });
 
   if (!issued) {
-    return onlyLocalHits();
+    return finalize(true);
   }
 
   try {
     const res = await issued.response;
     if ((res.status >= 300 && res.status < 400) || !res.ok) {
-      return onlyLocalHits();
+      return finalize(true);
     }
     const rawJson: unknown = await res.json();
     const validatedRatings = validateBatchRatingsResponse(rawJson);
     if (!validatedRatings) {
-      return onlyLocalHits();
+      return finalize(true);
     }
     for (const [id, record] of Object.entries(validatedRatings)) {
       if (!missingSet.has(id) || record.tweet_id !== id) continue;
       putInMemoryCache(record);
       result[id] = record;
+      syncableRatings.push(record);
     }
-    return onlyLocalHits();
+    return finalize(true);
   } catch {
-    return onlyLocalHits();
+    return finalize(true);
   }
 }
 

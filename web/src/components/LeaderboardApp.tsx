@@ -196,7 +196,7 @@ export function LeaderboardApp({
               <div className="mb-2 flex items-center justify-between text-xs font-bold text-[#475569]">
                 <span>
                   本次评级结果（
-                  {liveResult.cached ? "命中 24h 缓存，不扣额度" : "实时完成，已自动收录至公开榜"}
+                  {liveResult.cached ? "命中 30 天缓存，不扣额度" : "实时完成，已自动收录至公开榜"}
                   ）
                 </span>
                 {liveResult.quota.remaining !== null && !liveResult.quota.bypassed && (

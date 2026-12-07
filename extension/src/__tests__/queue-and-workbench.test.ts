@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  BYOK_SECRETS_KEY,
   clearMemoryCacheForTests,
   formatBadgeText,
   handleBatchRatings,
@@ -331,7 +332,8 @@ describe("Queue storage, deduplication, caps, dismissedIds, and Action Badge", (
       expect(resReSee.summary).toEqual({ total: 3, pending: 2, rated: 1 });
     }
 
-    // Enqueue 115 items across batches -> enforces 100-item cap keeping newest 100
+    // Enqueue 125 pending items across batches -> enforces 100-item cap while
+    // protecting rated item #2 (evicts oldest pending items first).
     for (let start = 10; start < 125; start += 25) {
       const batch = Array.from({ length: 25 }, (_, i) => makeCandidate(start + i));
       const r = await handleRuntimeMessage({
@@ -345,12 +347,198 @@ describe("Queue storage, deduplication, caps, dismissedIds, and Action Badge", (
     expect(qRes.ok).toBe(true);
     if (qRes.ok && "items" in qRes) {
       expect(qRes.items.length).toBe(100);
-      // Most recently discovered item (#134) is first
+      // Most recently discovered pending item (#134) is first; oldest rated item (#2) is preserved
       expect(qRes.items[0].tweetId).toBe(makeTweetId(134));
-      expect(qRes.items[99].tweetId).toBe(makeTweetId(35));
-      // 100 pending items -> badge shows "99+"
-      expect(setBadgeText).toHaveBeenLastCalledWith({ text: "99+" });
+      expect(qRes.items[98].tweetId).toBe(makeTweetId(36));
+      expect(qRes.items[99].tweetId).toBe(makeTweetId(2));
+      expect(qRes.items[99].status).toBe("rated");
+      expect(qRes.summary).toEqual({ total: 100, pending: 99, rated: 1 });
+      // 99 pending items + 1 protected rated item -> badge shows "99"
+      expect(setBadgeText).toHaveBeenLastCalledWith({ text: "99" });
     }
+  });
+
+  it("evicts oldest pending items before rated items at cap=100, and trims oldest rated items only when rated alone exceeds 100", async () => {
+    const { localStore, chromeMock } = createMockChrome({
+      [SETTINGS_KEY]: { apiBaseUrl: "https://worthread.example.com" },
+    });
+    (globalThis as { chrome?: unknown }).chrome = chromeMock;
+
+    // Seed 99 rated items (#1..#99, oldest=#1, newest=#99) + 1 pending item (#201) = 100 stored items
+    const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const seededItems: QueueItem[] = [
+      ...Array.from({ length: 99 }, (_, i) => {
+        const n = i + 1;
+        const id = makeTweetId(n);
+        return {
+          ...makeCandidate(n),
+          discoveredAt: new Date(baseMs + n * 1000).toISOString(),
+          status: "rated" as const,
+          rating: makeRating(id),
+        };
+      }),
+      {
+        ...makeCandidate(201),
+        discoveredAt: new Date(baseMs + 500_000).toISOString(),
+        status: "pending" as const,
+      },
+    ];
+    localStore.set(QUEUE_STORAGE_KEY, { items: seededItems, dismissedIds: [] });
+
+    // Pre-populate memoryCache with 3 freshly rated articles (#100, #101, #102)
+    const freshRatedIds = [100, 101, 102].map((n) => makeTweetId(n));
+    const batchFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ratings: Object.fromEntries(freshRatedIds.map((id) => [id, makeRating(id)])),
+      }),
+    }));
+    await handleBatchRatings(freshRatedIds, batchFetch as unknown as typeof fetch);
+
+    // Enqueue those 3 rated articles + 1 new pending article (#202) -> 102 rated + 2 pending total
+    const res = await handleRuntimeMessage({
+      type: "ENQUEUE_FEED_ARTICLES",
+      items: [
+        makeCandidate(100),
+        makeCandidate(101),
+        makeCandidate(102),
+        makeCandidate(202),
+      ],
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok && "items" in res) {
+      expect(res.items.length).toBe(100);
+      // All pending items (#201, #202) dropped first; oldest 2 rated items (#1, #2) trimmed -> #3..#102 kept
+      expect(res.items.every((item) => item.status === "rated")).toBe(true);
+      expect(res.items[0].tweetId).toBe(makeTweetId(102));
+      expect(res.items[99].tweetId).toBe(makeTweetId(3));
+      expect(res.summary).toEqual({ total: 100, pending: 0, rated: 100 });
+    }
+  });
+
+  it("handleBatchRatings falls back to chrome.storage.local x_worthread_queue on BYOK skip, backend miss, or offline error and backfills memoryCache", async () => {
+    const idLocalOnly = makeTweetId(501);
+    const idBackendHit = makeTweetId(502);
+    const idPending = makeTweetId(503);
+    const idTampered = makeTweetId(504);
+
+    const localRating = makeRating(idLocalOnly, {
+      grade: "S",
+      total_score: 91,
+      breakdown: { content: 91, parts: { evidence: 37, density: 32, honesty: 22 } },
+    });
+    const staleLocalBackendHit = makeRating(idBackendHit, {
+      grade: "B",
+      total_score: 65,
+      breakdown: { content: 65, parts: { evidence: 25, density: 22, honesty: 18 } },
+    });
+    const freshBackendHit = makeRating(idBackendHit, {
+      grade: "A",
+      total_score: 82,
+      breakdown: { content: 82, parts: { evidence: 33, density: 29, honesty: 20 } },
+    });
+    const tamperedRating = {
+      ...makeRating(idTampered),
+      total_score: 99, // disagrees with breakdown sum 90 -> rejected by validateRatingRecord
+    };
+
+    const seedQueue = {
+      items: [
+        {
+          ...makeCandidate(501),
+          discoveredAt: "2026-12-01T01:00:00.000Z",
+          status: "rated",
+          rating: localRating,
+        },
+        {
+          ...makeCandidate(502),
+          discoveredAt: "2026-12-01T02:00:00.000Z",
+          status: "rated",
+          rating: staleLocalBackendHit,
+        },
+        {
+          ...makeCandidate(503),
+          discoveredAt: "2026-12-01T03:00:00.000Z",
+          status: "pending",
+        },
+        {
+          ...makeCandidate(504),
+          discoveredAt: "2026-12-01T04:00:00.000Z",
+          status: "rated",
+          rating: tamperedRating,
+        },
+      ],
+      dismissedIds: [],
+    };
+
+    // Case 1: BYOK mode -> zero backend calls, returns valid local rated entries, ignores pending/tampered
+    const { localStore: byokLocal, chromeMock: byokChrome } = createMockChrome(
+      { [SETTINGS_KEY]: { apiBaseUrl: "https://worthread.example.com" } },
+      {
+        [BYOK_SECRETS_KEY]: { geminiApiKey: "test-byok-key", geminiModel: "gemini-2.5-flash" },
+        [QUEUE_STORAGE_KEY]: seedQueue,
+      }
+    );
+    (globalThis as { chrome?: unknown }).chrome = byokChrome;
+    const byokFetch = vi.fn();
+
+    const byokRes = await handleBatchRatings(
+      [idLocalOnly, idPending, idTampered],
+      byokFetch as unknown as typeof fetch
+    );
+    expect(byokFetch).not.toHaveBeenCalled();
+    expect(byokRes.ok).toBe(true);
+    if (byokRes.ok && "ratings" in byokRes) {
+      expect(Object.keys(byokRes.ratings)).toEqual([idLocalOnly]);
+      expect(byokRes.ratings[idLocalOnly].total_score).toBe(91);
+    }
+
+    // Verify memoryCache was backfilled: even after clearing local queue, next lookup hits memoryCache
+    byokLocal.delete(QUEUE_STORAGE_KEY);
+    const cachedFollowUp = await handleBatchRatings(
+      [idLocalOnly],
+      byokFetch as unknown as typeof fetch
+    );
+    expect(byokFetch).not.toHaveBeenCalled();
+    expect(cachedFollowUp.ok && "ratings" in cachedFollowUp && cachedFollowUp.ratings[idLocalOnly]?.total_score).toBe(91);
+
+    // Case 2: Public mode -> backend hit wins for idBackendHit, backend miss falls back to local queue for idLocalOnly
+    clearMemoryCacheForTests();
+    const { chromeMock: publicChrome } = createMockChrome(
+      { [SETTINGS_KEY]: { apiBaseUrl: "https://worthread.example.com" } },
+      { [QUEUE_STORAGE_KEY]: seedQueue }
+    );
+    (globalThis as { chrome?: unknown }).chrome = publicChrome;
+    const publicFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ratings: { [idBackendHit]: freshBackendHit } }),
+    }));
+
+    const pubRes = await handleBatchRatings(
+      [idLocalOnly, idBackendHit, idPending, idTampered],
+      publicFetch as unknown as typeof fetch
+    );
+    expect(publicFetch).toHaveBeenCalledTimes(1);
+    expect(pubRes.ok).toBe(true);
+    if (pubRes.ok && "ratings" in pubRes) {
+      expect(Object.keys(pubRes.ratings).sort()).toEqual([idLocalOnly, idBackendHit]);
+      expect(pubRes.ratings[idBackendHit].total_score).toBe(82);
+      expect(pubRes.ratings[idLocalOnly].total_score).toBe(91);
+    }
+
+    // Case 3: Public mode offline / network error -> falls back to local queue
+    clearMemoryCacheForTests();
+    const offlineFetch = vi.fn(async () => {
+      throw new Error("offline");
+    });
+    const offlineRes = await handleBatchRatings(
+      [idLocalOnly],
+      offlineFetch as unknown as typeof fetch
+    );
+    expect(offlineFetch).toHaveBeenCalledTimes(1);
+    expect(offlineRes.ok && "ratings" in offlineRes && offlineRes.ratings[idLocalOnly]?.total_score).toBe(91);
   });
 
   it("enforces dismissedIds (max 200), blocks auto-recollect after dismiss, allows manual re-enqueue, and supports remove/clear", async () => {

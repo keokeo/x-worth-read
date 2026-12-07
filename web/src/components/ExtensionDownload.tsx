@@ -48,7 +48,11 @@ export function ExtensionDownload() {
             不爬 X、不碰 X Cookie。信息流里的长文直接显示 S/A/B/C 等级，一键展开避雷卡、复制 PNG 图卡。
           </p>
           <p className="mt-1.5 text-[11.5px] leading-relaxed text-[#64748B]">
-            支持 Chrome / Edge 等 Chromium 内核的电脑浏览器，手机暂不支持。暂未上架应用商店，新版本需手动下载替换。
+            支持 Chrome / Edge 等 Chromium 内核的电脑浏览器，手机暂不支持。暂未上架应用商店，新版本需手动下载替换：更新时请直接覆盖原文件夹并在{" "}
+            <code className="rounded bg-[#F1F5F9] px-1 py-0.5 font-mono text-[11px] text-[#0F172A]">
+              chrome://extensions
+            </code>{" "}
+            点击刷新，不要先点「移除」（否则会清空浏览器本地历史记录）。
           </p>
         </div>
 

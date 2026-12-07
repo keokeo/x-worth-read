@@ -24,6 +24,7 @@ import {
   normalizeAndClampModelRating,
 } from "../layer1";
 import {
+  CACHE_TTL_MS,
   DB_FINALIZE_RESERVE_MS,
   DB_WRITE_TIMEOUT_MS,
   QUOTA_REFUND_TIMEOUT_MS,
@@ -411,7 +412,7 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
     });
   });
 
-  it("SQLite & in-memory leaderboard never expose expired or legacy C/0 rows (items, totals, stats)", async () => {
+  it("SQLite & in-memory leaderboard + batch keep valid X Articles beyond TTL while blocking legacy C/0 and non-article rows", async () => {
     const storage = new SqliteStorage(":memory:");
     try {
       const nowIso = "2026-12-03T12:00:00.000Z";
@@ -422,7 +423,7 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
           grade: "S",
           total_score: 90,
           breakdown: { content: 90, parts: { evidence: 36, density: 32, honesty: 22 } },
-          expires_at: "2026-12-03T11:59:59.000Z", // expired
+          expires_at: "2026-12-03T11:59:59.000Z", // past /api/rate cache TTL, still valid X Article
         })
       );
       await storage.saveRating(
@@ -436,19 +437,43 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
       );
       await storage.saveRating(
         makeRecord({
+          tweet_id: "2126661354790789208",
+          grade: "C",
+          total_score: 0,
+          breakdown: { content: 0, parts: null },
+          verdict: "已完成综合评级，请结合分项分决定是否精读。",
+          expires_at: "2026-12-01T00:00:00.000Z", // expired AND malformed
+        })
+      );
+      await storage.saveRating(
+        makeRecord({
           tweet_id: "2126661354790789209",
           is_article: false, // historical Blue-V long post row
         })
       );
 
+      // Valid X Articles remain on the public leaderboard regardless of expires_at;
+      // malformed C/0 rows (fresh or expired) and non-X-Article rows stay strictly blocked.
       const board = await storage.listLeaderboard({ nowIso });
-      expect(board.items.map((r) => r.tweet_id)).toEqual(["2126661354790789201"]);
-      expect(board.total).toBe(1);
-      expect(board.stats).toEqual({ total_rated: 1, s_count: 0, a_count: 1, b_count: 0, c_count: 0 });
+      expect(board.items.map((r) => r.tweet_id)).toEqual([
+        "2126661354790789202",
+        "2126661354790789201",
+      ]);
+      expect(board.total).toBe(2);
+      expect(board.stats).toEqual({ total_rated: 2, s_count: 1, a_count: 1, b_count: 0, c_count: 0 });
 
-      // Legacy C/0 rows and historical non-X-Article rows are never served as cache hits / batch hits either.
+      // getCachedRating STILL enforces expires_at > nowIso (controls /api/rate re-rating),
+      // while blocking malformed and non-article rows.
+      expect((await storage.getCachedRating("2126661354790789201", nowIso))?.tweet_id).toBe(
+        "2126661354790789201"
+      );
+      expect(await storage.getCachedRating("2126661354790789202", nowIso)).toBeNull();
       expect(await storage.getCachedRating("2126661354790789203", nowIso)).toBeNull();
+      expect(await storage.getCachedRating("2126661354790789208", nowIso)).toBeNull();
       expect(await storage.getCachedRating("2126661354790789209", nowIso)).toBeNull();
+
+      // getRatingsBatch returns all valid X Articles (including past-TTL rows) for feed badges,
+      // while still dropping malformed and non-article rows.
       expect(
         Object.keys(
           await storage.getRatingsBatch(
@@ -456,24 +481,117 @@ describe("BLOCK-5: model output never degrades to a default C/0 rating", () => {
               "2126661354790789201",
               "2126661354790789202",
               "2126661354790789203",
+              "2126661354790789208",
               "2126661354790789209",
             ],
             nowIso
           )
-        )
-      ).toEqual(["2126661354790789201"]);
+        ).sort()
+      ).toEqual(["2126661354790789201", "2126661354790789202"]);
 
-      // Pure compute guard (used by both backends) also drops expired and non-X-Article rows.
+      // Pure compute guard (used by both backends) keeps past-TTL valid articles and drops
+      // non-X-Article and malformed rows.
       const computed = computeLeaderboardResponse(
         [
           makeRecord({ tweet_id: "2126661354790789204" }),
           makeRecord({ tweet_id: "2126661354790789205", expires_at: nowIso }),
           makeRecord({ tweet_id: "2126661354790789206", is_article: false }),
+          makeRecord({
+            tweet_id: "2126661354790789207",
+            grade: "C",
+            total_score: 0,
+            breakdown: { content: 0, parts: null },
+            verdict: "已完成综合评级，请结合分项分决定是否精读。",
+          }),
         ],
         { nowIso }
       );
-      expect(computed.items.map((r) => r.tweet_id)).toEqual(["2126661354790789204"]);
-      expect(computed.stats.total_rated).toBe(1);
+      expect(computed.items.map((r) => r.tweet_id).sort()).toEqual([
+        "2126661354790789204",
+        "2126661354790789205",
+      ]);
+      expect(computed.stats.total_rated).toBe(2);
+    } finally {
+      await storage.close();
+    }
+  });
+
+  it("POST /api/rate uses a 30-day cache TTL: hits cache within 30 days and re-rates + refreshes expires_at after 30 days", async () => {
+    expect(CACHE_TTL_MS).toBe(30 * 24 * 60 * 60 * 1000);
+    const storage = new SqliteStorage(":memory:");
+    try {
+      const tweetId = "2126661354790789250";
+      const ip = "203.0.113.250";
+      const day0 = new Date("2026-12-01T00:00:00.000Z");
+      const day29 = new Date(day0.getTime() + 29 * 24 * 60 * 60 * 1000);
+      const day31 = new Date(day0.getTime() + 31 * 24 * 60 * 60 * 1000);
+
+      let modelCalls = 0;
+      const deps = {
+        fetchTweet: async () => makeTweet(tweetId),
+        rateTweet: async () => {
+          modelCalls += 1;
+          return {
+            ...makeVertexResult(),
+            normalized: normalizeAndClampModelRating({
+              ...VALID_MODEL_JSON,
+              grade: modelCalls === 1 ? "A" : "S",
+              total_score: modelCalls === 1 ? 82 : 90,
+              breakdown:
+                modelCalls === 1
+                  ? { evidence: 33, density: 29, honesty: 20 }
+                  : { evidence: 37, density: 31, honesty: 22 },
+            }),
+          };
+        },
+      };
+
+      const first = await rateOrGetCachedTweet({
+        tweetId,
+        ip,
+        ownerToken: null,
+        now: day0,
+        storage,
+        deps,
+      });
+      expect(first.cached).toBe(false);
+      expect(first.rating.expires_at).toBe(new Date(day0.getTime() + CACHE_TTL_MS).toISOString());
+      expect(modelCalls).toBe(1);
+
+      // Day 29 (< 30d): cache hit, zero model call
+      const hit = await rateOrGetCachedTweet({
+        tweetId,
+        ip,
+        ownerToken: null,
+        now: day29,
+        storage,
+        deps,
+      });
+      expect(hit.cached).toBe(true);
+      expect(hit.quota.charged).toBe(false);
+      expect(modelCalls).toBe(1);
+
+      // Day 31 (> 30d): still visible on leaderboard & batch before re-rating
+      expect((await storage.listLeaderboard()).items.map((r) => r.tweet_id)).toEqual([tweetId]);
+      expect(Object.keys(await storage.getRatingsBatch([tweetId]))).toEqual([tweetId]);
+      expect(await storage.getCachedRating(tweetId, day31.toISOString())).toBeNull();
+
+      // Re-rating on day 31 calls model again and refreshes expires_at to day 31 + 30d
+      const refreshed = await rateOrGetCachedTweet({
+        tweetId,
+        ip,
+        ownerToken: null,
+        now: day31,
+        storage,
+        deps,
+      });
+      expect(refreshed.cached).toBe(false);
+      expect(refreshed.rating.total_score).toBe(90);
+      expect(refreshed.rating.grade).toBe("S");
+      expect(refreshed.rating.expires_at).toBe(
+        new Date(day31.getTime() + CACHE_TTL_MS).toISOString()
+      );
+      expect(modelCalls).toBe(2);
     } finally {
       await storage.close();
     }
@@ -617,7 +735,7 @@ describe("BLOCK-3: Neon Postgres connection / query / refund are bounded", () =>
     expect(Date.now() - started).toBeLessThan(1_000);
   });
 
-  it("Postgres public leaderboard SQL filters `expires_at > $1` and drops expired rows even if returned", async () => {
+  it("Postgres public leaderboard & batch SQL filter `is_article = TRUE` without hiding past-TTL rows, while getCachedRating still enforces `expires_at > $2`", async () => {
     const nowIso = "2026-12-03T12:00:00.000Z";
     const toRow = (r: RatingRecord) => ({
       tweet_id: r.tweet_id,
@@ -644,30 +762,63 @@ describe("BLOCK-3: Neon Postgres connection / query / refund are bounded", () =>
       rated_at: r.rated_at,
       expires_at: r.expires_at,
     });
+    const freshRow = toRow(makeRecord({ tweet_id: "2126661354790789301" }));
+    const pastTtlRow = toRow(
+      makeRecord({
+        tweet_id: "2126661354790789302",
+        expires_at: "2026-12-02T00:00:00.000Z",
+      })
+    );
+    const brokenRow = toRow(
+      makeRecord({
+        tweet_id: "2126661354790789303",
+        grade: "C",
+        total_score: 0,
+        breakdown: { content: 0, parts: null },
+        verdict: "已完成综合评级，请结合分项分决定是否精读。",
+      })
+    );
     const { pool, queries } = createFakePool({
-      rows: (sql) =>
-        sql.includes("FROM ratings")
-          ? [
-              toRow(makeRecord({ tweet_id: "2126661354790789301" })),
-              // A misbehaving / stale replica returning an expired row anyway:
-              toRow(
-                makeRecord({
-                  tweet_id: "2126661354790789302",
-                  expires_at: "2026-12-02T00:00:00.000Z",
-                })
-              ),
-            ]
-          : [],
+      rows: (sql) => {
+        if (!sql.includes("FROM ratings")) return [];
+        if (sql.includes("tweet_id = $1")) return [pastTtlRow];
+        return [freshRow, pastTtlRow, brokenRow];
+      },
     });
-    const pg = new PostgresStorage("postgres://x", { poolFactory: () => pool });
+    const pg = new PostgresStorage("postgres://x", {
+      poolFactory: () => pool,
+      leaderboardCacheTtlMs: 0,
+    });
     const board = await pg.listLeaderboard({ nowIso });
 
-    const boardQuery = queries.find((q) => q.sql.includes("FROM ratings"));
-    expect(boardQuery?.sql).toMatch(/WHERE\s+expires_at\s*>\s*\$1/);
-    expect(boardQuery?.params).toEqual([nowIso]);
-    expect(board.items.map((r) => r.tweet_id)).toEqual(["2126661354790789301"]);
-    expect(board.items[0]).toMatchObject({ total_score: 82, breakdown: { content: 82, parts: { evidence: 33, density: 29, honesty: 20 } } });
-    expect(board.stats.total_rated).toBe(1);
+    const boardQuery = queries.find(
+      (q) => q.sql.includes("FROM ratings") && q.sql.includes("ORDER BY")
+    );
+    expect(boardQuery?.sql).toMatch(/WHERE\s+is_article\s*=\s*TRUE/);
+    expect(boardQuery?.sql).not.toMatch(/expires_at/);
+    expect(board.items.map((r) => r.tweet_id).sort()).toEqual([
+      "2126661354790789301",
+      "2126661354790789302",
+    ]);
+    expect(board.stats.total_rated).toBe(2);
+
+    const batch = await pg.getRatingsBatch(
+      ["2126661354790789301", "2126661354790789302", "2126661354790789303"],
+      nowIso
+    );
+    const batchQuery = queries.find((q) => q.sql.includes("ANY($1::text[])"));
+    expect(batchQuery?.sql).toMatch(/is_article\s*=\s*TRUE/);
+    expect(batchQuery?.sql).not.toMatch(/expires_at/);
+    expect(Object.keys(batch).sort()).toEqual([
+      "2126661354790789301",
+      "2126661354790789302",
+    ]);
+
+    // getCachedRating keeps SQL + JS expiry guard so expired rows trigger re-rating.
+    const cached = await pg.getCachedRating("2126661354790789302", nowIso);
+    const cacheQuery = queries.find((q) => q.sql.includes("tweet_id = $1"));
+    expect(cacheQuery?.sql).toMatch(/expires_at\s*>\s*\$2/);
+    expect(cached).toBeNull();
   });
 });
 

@@ -578,10 +578,10 @@ describe("v1.1 legacy cache compatibility — Postgres (Neon)", () => {
     expect(selects()).toBe(2);
   });
 
-  it("snapshot still hides rows that expire while cached", async () => {
+  it("snapshot keeps valid historical rows visible after expires_at passes", async () => {
     const { pool } = makeFakePgPool([legacyRow("2126661354790799031", "2026-12-04T10:00:00.000Z")]);
     const pg = new PostgresStorage("postgres://x", { poolFactory: () => pool, leaderboardCacheTtlMs: 60_000 });
     expect((await pg.listLeaderboard({ nowIso: "2026-12-04T09:59:00.000Z" })).total).toBe(1);
-    expect((await pg.listLeaderboard({ nowIso: "2026-12-04T10:00:01.000Z" })).total).toBe(0);
+    expect((await pg.listLeaderboard({ nowIso: "2026-12-04T10:00:01.000Z" })).total).toBe(1);
   });
 });

@@ -43,7 +43,7 @@ import {
   type VertexRatingResult,
 } from "./vertex";
 
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * Absolute wall-clock budget for one /api/rate request (Vercel maxDuration = 60s).
@@ -439,7 +439,7 @@ export async function rateOrGetCachedTweet(params: {
         () => new PipelineTimeoutError("model")
       );
 
-      const now = new Date();
+      const now = params.now ?? new Date();
       const expires = new Date(now.getTime() + CACHE_TTL_MS);
 
       const record: RatingRecord = {
