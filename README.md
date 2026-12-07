@@ -61,7 +61,7 @@ X WorthRead 从设计之初坚持 **零账号风控 + 最小权限 + 零凭据�
 
 最省事：打开好文榜首页 [x-worth-read.vercel.app](https://x-worth-read.vercel.app/#install-guide)，点「下载 Chrome 插件」即可拿到最新发布包，页面上附 4 步安装说明（下载直链由 `web/package.json` 的 version 生成，发版时与 `extension/manifest.json` 同步即可）。
 
-1. 下载发布包 `x-worth-read-extension-v1.2.1.zip`（[GitHub Releases](https://github.com/keokeo/x-worth-read/releases/latest)）并解压，或在本地构建：
+1. 下载发布包 `x-worth-read-extension-v1.2.2.zip`（[GitHub Releases](https://github.com/keokeo/x-worth-read/releases/latest)）并解压，或在本地构建：
    ```bash
    cd extension
    npm install

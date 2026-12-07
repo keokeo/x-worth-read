@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "X WorthRead · X 长文避雷评分",
   "short_name": "X WorthRead",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "3 秒定去留：零风控、100% 按正文含金量为 X 长文评分（不看点赞与评论），悬浮展示避雷评分卡并一键复制高颜值 PNG 图卡。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAukJlEDqkBbPDipfkOzFHPuHMOw6qI2dQh5UVkahPWRRyN1LNLQZ6SX4PcAAy8+3RFasuMTCR9zziE5IwFUZVInGgBbZcKqJn9J/EfLhun0w4BLIxChPfQJ1m2zEFw1rYtkFHR9WancjhAFCYU43ccPcFTGF+dZpVT08vCvQ14mtVmouWa7ZgCAy/XkZ6Z7U2n6FsJDDA/GgfgYl34ZtDDAAGPd/pZEc1o1H7RQ5yBZzXIl9gn5ui/UGl+rGw5IDA0JE3CSbuXQdUY6Z/FKm+E+8MFm0igmur7BS0H+znQXTMohy43iO446dPmnGKgP36P0FGbXg7Lddq+jUu2zXUKQIDAQAB",
   "icons": {
