@@ -147,7 +147,8 @@ async function runBuild() {
     build({
       entryPoints: [path.join(ROOT, "src/popup.ts")],
       bundle: true,
-      format: "iife",
+      format: "esm",
+      platform: "browser",
       target: "chrome120",
       outfile: path.join(DIST, "popup.js"),
       minify: false,

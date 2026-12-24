@@ -42,7 +42,7 @@
     .sub { font-size: 11px; color: #64748B; }
     .tabs {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(3, 1fr);
       gap: 6px;
       background: #E2E8F0;
       padding: 3px;
@@ -229,6 +229,22 @@
       padding: 3px 7px;
       word-break: break-word;
     }
+    .q-ext {
+      font-size: 10.8px;
+      font-weight: 700;
+      line-height: 1.4;
+      color: #0369A1;
+      background: #F0F9FF;
+      border: 1px solid #BAE6FD;
+      border-radius: 6px;
+      padding: 3px 7px;
+      word-break: break-word;
+    }
+    .q-ext.degraded {
+      color: #64748B;
+      background: #F8FAFC;
+      border-color: #E2E8F0;
+    }
     .q-meta {
       font-size: 11px;
       color: #64748B;
@@ -298,7 +314,9 @@
     }
     input[type="url"],
     input[type="text"],
-    input[type="password"] {
+    input[type="password"],
+    select,
+    textarea {
       width: 100%;
       border: 1px solid #CBD5E1;
       border-radius: 8px;
@@ -307,10 +325,61 @@
       color: #0F172A;
       background: #F8FAFC;
       outline: none;
+      font-family: inherit;
     }
     input[type="url"]:focus,
     input[type="text"]:focus,
-    input[type="password"]:focus { border-color: #2563EB; background: #FFFFFF; }
+    input[type="password"]:focus,
+    select:focus,
+    textarea:focus { border-color: #2563EB; background: #FFFFFF; }
+    textarea.code-area {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      resize: vertical;
+    }
+    .export-meta {
+      display: none;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1.45;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: #F0F9FF;
+      border: 1px solid #BAE6FD;
+      color: #0369A1;
+      word-break: break-word;
+    }
+    .export-meta.visible { display: block; }
+    .export-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .export-actions button {
+      border: 1px solid #CBD5E1;
+      background: #FFFFFF;
+      color: #334155;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .export-actions button:hover:not(:disabled) { background: #F1F5F9; }
+    .export-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .export-actions .btn-extract {
+      background: #059669;
+      border-color: #059669;
+      color: #FFFFFF;
+    }
+    .export-actions .btn-extract:hover:not(:disabled) { background: #047857; }
+    .export-actions .btn-copy-md {
+      background: #0F172A;
+      border-color: #0F172A;
+      color: #FFFFFF;
+    }
+    .export-actions .btn-copy-md:hover:not(:disabled) { background: #1E293B; }
     .byok-box {
       border: 1px solid #DCE5F2;
       background: #F8FAFC;
@@ -432,6 +501,9 @@
     <button id="tabQueue" class="tab-btn active" type="button" role="tab" aria-selected="true">
       待评级 (0)
     </button>
+    <button id="tabExport" class="tab-btn" type="button" role="tab" aria-selected="false">
+      笔记导出
+    </button>
     <button id="tabSettings" class="tab-btn" type="button" role="tab" aria-selected="false">
       设置
     </button>
@@ -447,6 +519,43 @@
 
     <div id="queueBanner" class="banner" role="status"></div>
     <div id="queueList" class="queue-list"></div>
+  </section>
+
+  <section id="panelExport" class="panel" role="tabpanel">
+    <div class="card">
+      <div>
+        <label class="field-label" for="exportQueueSelect">关联队列推文（可选，附带评级结论）</label>
+        <select id="exportQueueSelect">
+          <option value="">仅提纯粘贴的外链网页 HTML</option>
+        </select>
+      </div>
+
+      <div>
+        <label class="field-label" for="exportSourceUrl">外链原文 URL（可选，仅限 http/https）</label>
+        <input id="exportSourceUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://blog.example.com/post" />
+      </div>
+
+      <div>
+        <label class="field-label" for="exportHtmlInput">粘贴网页 HTML 源码（本地 webxtract 提纯，无需额外站点权限）</label>
+        <textarea id="exportHtmlInput" class="code-area" rows="5" spellcheck="false" placeholder="粘贴 <article>...</article> 或整页 HTML，点击下方按钮本地提纯为干净 Markdown..."></textarea>
+        <div class="hint">100% 在扩展本地运行 webxtract（无外部请求、自动清洗 javascript:/data: 危险链接）</div>
+      </div>
+
+      <div class="export-actions">
+        <button id="extractMarkdownBtn" class="btn-extract" type="button">提纯 Markdown</button>
+        <button id="copyMarkdownBtn" class="btn-copy-md" type="button" disabled>复制 Markdown</button>
+        <button id="downloadMarkdownBtn" type="button" disabled>下载 .md</button>
+        <button id="clearExportBtn" type="button">清空</button>
+      </div>
+
+      <div id="exportMeta" class="export-meta" role="status"></div>
+
+      <div>
+        <label class="field-label" for="exportPreview">干净 Markdown 笔记预览</label>
+        <textarea id="exportPreview" class="code-area" rows="7" readonly placeholder="提纯结果或队列推文笔记将显示在这里，可一键复制或下载 .md..."></textarea>
+      </div>
+      <div id="exportStatus" class="status"></div>
+    </div>
   </section>
 
   <section id="panelSettings" class="panel" role="tabpanel">
@@ -507,6 +616,6 @@
     Powered by <a href="https://x.com/KeoKeoZ" target="_blank" rel="noopener noreferrer">@KeoKeoZ</a> · 绝不读取 X Cookie
   </div>
 
-  <script src="popup.js"></script>
+  <script type="module" src="popup.js"></script>
 </body>
 </html>

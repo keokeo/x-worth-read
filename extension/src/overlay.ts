@@ -6,6 +6,7 @@ import {
   type ExtensionSettings,
   type RatingRecord,
 } from "./types";
+import { formatExternalArticleSummary } from "../../web/src/shared/external-article";
 import {
   ACTION_LABELS,
   GRADE_COLORS,
@@ -103,6 +104,23 @@ const STATIC_OVERLAY_CSS = `
   font-weight: 700;
   line-height: 1.45;
   word-break: break-word;
+}
+.ext-note {
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid #BAE6FD;
+  background: #F0F9FF;
+  color: #0369A1;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.ext-note.degraded {
+  border-color: #E2E8F0;
+  background: #F8FAFC;
+  color: #64748B;
 }
 .bars {
   display: grid;
@@ -345,7 +363,11 @@ export function showFloatingRatingCard(
     createEl(
       "div",
       "sub",
-      `预计精读约 ${rating.estimated_read_mins} 分钟 · X Article 长文`
+      `预计精读约 ${rating.estimated_read_mins} 分钟 · ${
+        rating.external_article?.status === "extracted"
+          ? `外链长文 · ${rating.external_article.domain}`
+          : "X Article 长文"
+      }`
     )
   );
   badgeWrap.appendChild(titleGroup);
@@ -381,6 +403,20 @@ export function showFloatingRatingCard(
     strip.setAttribute("role", "note");
     strip.title = penalties.map((p) => `${p.label}：${p.reason}`).join("\n");
     card.appendChild(strip);
+  }
+
+  // External article deep-read badge (pure textContent, zero HTML interpolation)
+  const extMeta = rating.external_article ?? null;
+  const extSummary = formatExternalArticleSummary(extMeta);
+  if (extSummary && extMeta) {
+    const isExtracted = extMeta.status === "extracted";
+    const extEl = createEl(
+      "div",
+      isExtracted ? "ext-note" : "ext-note degraded",
+      `${isExtracted ? "📄 " : "ℹ "}${extSummary}`
+    );
+    extEl.setAttribute("role", "note");
+    card.appendChild(extEl);
   }
 
   // Tags

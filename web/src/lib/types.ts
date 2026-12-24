@@ -1,4 +1,8 @@
 import type {
+  ExternalArticleMeta,
+  ExternalArticleStatus,
+} from "../shared/external-article";
+import type {
   Layer1Metrics,
   LegacyRatingBreakdown,
   LEGACY_V11_REPLY_FIELDS,
@@ -8,6 +12,10 @@ import type {
   ScoringVersion,
 } from "../shared/scoring";
 
+export type {
+  ExternalArticleMeta,
+  ExternalArticleStatus,
+} from "../shared/external-article";
 export type {
   Layer1Metrics,
   PenaltyType,
@@ -33,6 +41,10 @@ export interface FetchedTweet {
   title: string;
   content: string;
   is_article: boolean;
+  /** 推文文本/实体/卡片中提取到的去重外部文章候选链接（已过滤 X 域名与媒体直链）。 */
+  external_urls?: string[];
+  /** 深读外链正文后的提纯元数据（已提纯或降级状态）。 */
+  external_article?: ExternalArticleMeta | null;
   created_at: string | null;
   metrics: RawTweetMetrics;
 }
@@ -74,6 +86,8 @@ export interface RatingRecord {
   expires_at: string;
   /** 互动数最近一次刷新时间（ISO）；历史未刷新记录回退为 rated_at。 */
   metrics_updated_at?: string | null;
+  /** 外链长文提纯深读元数据（若推文含外链文章，记录提纯结果或降级原因）。 */
+  external_article?: ExternalArticleMeta | null;
 }
 
 export interface MetricsRefreshApiResponse {

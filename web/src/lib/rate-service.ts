@@ -35,9 +35,25 @@ import {
 } from "./ratelimit";
 
 export { ClientIpUnavailableError, DatabaseTimeoutError, ModelOutputInvalidError, PipelineTimeoutError };
-import { SCORING_VERSION } from "../shared/scoring";
+import {
+  EXTERNAL_ENRICH_TWEET_MAX_CHARS,
+  type ExternalArticleMeta,
+} from "../shared/external-article";
+import {
+  isGenericArticleTitle,
+  pickBetterTitle,
+  SCORING_VERSION,
+  stripStandaloneUrls,
+} from "../shared/scoring";
+import {
+  EXTERNAL_FETCH_TIMEOUT_MS,
+  fetchAndExtractExternalArticle,
+  type ExternalArticleExtractionOutcome,
+  type ExternalArticleFetchOptions,
+} from "./external-article";
 import type { FetchedTweet, RateApiResponse, RatingRecord } from "./types";
 import {
+  MIN_MODEL_ATTEMPT_MS,
   MODEL_CALL_TIMEOUT_MS,
   rateTweetWithVertex,
   type VertexRatingResult,
@@ -103,6 +119,10 @@ export interface RateTweetDependencies {
     tweetId: string,
     options?: { timeoutMs?: number }
   ) => Promise<FetchedTweet>;
+  extractExternalArticle?: (
+    url: string,
+    options?: ExternalArticleFetchOptions
+  ) => Promise<ExternalArticleExtractionOutcome>;
   rateTweet?: (params: {
     tweet: FetchedTweet;
     timeoutBudgetMs?: number;
@@ -110,6 +130,35 @@ export interface RateTweetDependencies {
     deadlineMs?: number;
     clock?: () => number;
   }) => Promise<VertexRatingResult>;
+}
+
+function buildEnrichedExternalContent(
+  tweet: FetchedTweet,
+  outcome: Extract<ExternalArticleExtractionOutcome, { ok: true }>
+): string {
+  const parts: string[] = [];
+  const tweetIntro = stripStandaloneUrls(tweet.content);
+  if (tweetIntro.length > 0) {
+    parts.push(`【原推文导语】\n${tweetIntro}`);
+  }
+
+  const headerLines = [
+    `【外链文章正文（来源：${outcome.meta.domain}${
+      outcome.meta.site ? ` · ${outcome.meta.site}` : ""
+    }）】`,
+  ];
+  if (outcome.meta.title) {
+    headerLines.push(`标题：${outcome.meta.title}`);
+  }
+  if (outcome.meta.published_at) {
+    headerLines.push(`发布时间：${outcome.meta.published_at}`);
+  }
+  if (outcome.meta.word_count > 0) {
+    headerLines.push(`词数：约 ${outcome.meta.word_count} 词`);
+  }
+
+  parts.push(`${headerLines.join("\n")}\n\n${outcome.budgetedMarkdown}`);
+  return parts.join("\n\n");
 }
 
 /**
@@ -170,6 +219,8 @@ export async function rateOrGetCachedTweet(params: {
     );
   const storage = params.storage ?? getStorage();
   const fetchTweet = params.deps?.fetchTweet ?? fetchTweetFromFxTwitter;
+  const extractExternalArticle =
+    params.deps?.extractExternalArticle ?? fetchAndExtractExternalArticle;
   const rateTweet = params.deps?.rateTweet ?? rateTweetWithVertex;
 
   const ipLimit = params.dailyLimit ?? getDailyFreeLimit();
@@ -416,12 +467,113 @@ export async function rateOrGetCachedTweet(params: {
         fxBudgetMs,
         () => new PipelineTimeoutError("fxtwitter")
       );
-      if (!tweet.is_article) {
+      const externalUrls = Array.isArray(tweet.external_urls)
+        ? tweet.external_urls
+        : [];
+      const hasExternalUrls = externalUrls.length > 0;
+      if (!tweet.is_article && !hasExternalUrls) {
         throw new NotLongFormError();
       }
 
+      // Optional external-article deep reading (SSRF-safe + fail-open to tweet text).
+      // Triggered when a tweet contains an external blog/article link and either is
+      // not an X Article or has short body text (< 1,500 chars).
+      let tweetForModel: FetchedTweet = tweet;
+      let externalArticleMeta: ExternalArticleMeta | null = null;
+      let effectiveIsArticle = tweet.is_article;
+
+      const shouldReadExternal =
+        hasExternalUrls &&
+        (!tweet.is_article ||
+          tweet.content.trim().length < EXTERNAL_ENRICH_TWEET_MAX_CHARS);
+
+      if (shouldReadExternal) {
+        const primaryUrl = externalUrls[0];
+        const extBudgetMs = Math.min(
+          EXTERNAL_FETCH_TIMEOUT_MS,
+          remainingUntil(upstreamDeadlineMs) - MIN_MODEL_ATTEMPT_MS - 1_000
+        );
+
+        let domain = "unknown";
+        try {
+          domain = new URL(primaryUrl).hostname.toLowerCase();
+        } catch {
+          domain = "unknown";
+        }
+
+        if (extBudgetMs < 500) {
+          externalArticleMeta = {
+            status: "timeout",
+            url: primaryUrl,
+            domain,
+            title: null,
+            site: null,
+            authors: [],
+            published_at: null,
+            word_count: 0,
+            is_article: false,
+            char_len: 0,
+            truncated: false,
+            reason: "insufficient_pipeline_budget",
+          };
+        } else {
+          let outcome: ExternalArticleExtractionOutcome;
+          try {
+            outcome = await withTimeout(
+              extractExternalArticle(primaryUrl, {
+                timeoutMs: extBudgetMs,
+                clock,
+              }),
+              extBudgetMs + 250,
+              () => new PipelineTimeoutError("external_article")
+            );
+          } catch {
+            outcome = {
+              ok: false,
+              meta: {
+                status: "timeout",
+                url: primaryUrl,
+                domain,
+                title: null,
+                site: null,
+                authors: [],
+                published_at: null,
+                word_count: 0,
+                is_article: false,
+                char_len: 0,
+                truncated: false,
+                reason: "extract_timeout",
+              },
+            };
+          }
+
+          externalArticleMeta = outcome.meta;
+          if (outcome.ok) {
+            const enrichedContent = buildEnrichedExternalContent(tweet, outcome);
+            const enrichedTitle =
+              !tweet.is_article || isGenericArticleTitle(tweet.title)
+                ? pickBetterTitle(outcome.meta.title, tweet.title)
+                : tweet.title;
+            tweetForModel = {
+              ...tweet,
+              is_article: true,
+              title: enrichedTitle,
+              content: enrichedContent,
+              external_article: outcome.meta,
+            };
+            effectiveIsArticle = true;
+          } else {
+            // Fail-open to original tweet text with degraded external_article status.
+            tweetForModel = {
+              ...tweet,
+              external_article: outcome.meta,
+            };
+          }
+        }
+      }
+
       // Display metadata only (read time, public counts) — never passed to the model.
-      const metrics = computeLayer1Metrics(tweet.content, tweet.metrics);
+      const metrics = computeLayer1Metrics(tweetForModel.content, tweetForModel.metrics);
 
       // Model (incl. retries/backoffs): capped by the same absolute upstream deadline.
       const modelBudgetMs = Math.min(
@@ -430,7 +582,7 @@ export async function rateOrGetCachedTweet(params: {
       );
       const vertexResult = await withTimeout(
         rateTweet({
-          tweet,
+          tweet: tweetForModel,
           timeoutBudgetMs: modelBudgetMs,
           deadlineMs: upstreamDeadlineMs,
           clock,
@@ -443,13 +595,13 @@ export async function rateOrGetCachedTweet(params: {
       const expires = new Date(now.getTime() + CACHE_TTL_MS);
 
       const record: RatingRecord = {
-        tweet_id: tweet.tweet_id,
-        url: tweet.url,
-        author_name: tweet.author_name,
-        author_handle: tweet.author_handle,
-        author_avatar: tweet.author_avatar,
-        title: tweet.title,
-        is_article: tweet.is_article,
+        tweet_id: tweetForModel.tweet_id,
+        url: tweetForModel.url,
+        author_name: tweetForModel.author_name,
+        author_handle: tweetForModel.author_handle,
+        author_avatar: tweetForModel.author_avatar,
+        title: tweetForModel.title,
+        is_article: effectiveIsArticle,
         char_len: metrics.char_len,
         estimated_read_mins: metrics.estimated_read_mins,
         metrics,
@@ -466,7 +618,16 @@ export async function rateOrGetCachedTweet(params: {
         usage: vertexResult.usage,
         rated_at: now.toISOString(),
         expires_at: expires.toISOString(),
+        ...(externalArticleMeta ? { external_article: externalArticleMeta } : {}),
       };
+
+      // If this was a non-X-Article tweet whose external link failed/degraded,
+      // validate score completeness and return fail-open WITHOUT caching a
+      // transient degradation or polluting the public long-form leaderboard.
+      if (!effectiveIsArticle) {
+        assertPersistableRating({ ...record, is_article: true });
+        return record;
+      }
 
       // Persistence guard (second line of defence after strict model-output
       // validation): incomplete / default C-0 ratings never reach the DB, the

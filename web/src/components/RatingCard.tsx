@@ -8,6 +8,10 @@ import type {
   RatingRecord,
 } from "@/lib/types";
 import {
+  formatExternalArticleSummary,
+  sanitizeSafeExternalUrl,
+} from "@/shared/external-article";
+import {
   ACTION_LABELS,
   breakdownBars,
   formatBreakdown,
@@ -153,6 +157,11 @@ export function RatingCard({
   const actionLabel = ACTION_LABELS[rating.grade] ?? ACTION_LABELS.B;
   // Legacy cached rows have no penalties → null → no strip (never fake "0 毒点").
   const penaltySummary = formatPenaltySummary(rating.penalties);
+  const externalArticle = rating.external_article ?? null;
+  const externalSummary = formatExternalArticleSummary(externalArticle);
+  const safeExternalUrl = externalArticle
+    ? sanitizeSafeExternalUrl(externalArticle.url)
+    : null;
 
   const bars = breakdownBars(rating.breakdown);
 
@@ -243,6 +252,33 @@ export function RatingCard({
           </div>
         )}
 
+        {/* External article deep-read indicator (pure React text, sanitized http/https link only) */}
+        {externalSummary && externalArticle && (
+          <div
+            role="note"
+            className={`mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-[11.5px] font-semibold leading-snug ${
+              externalArticle.status === "extracted"
+                ? "border-[#BAE6FD] bg-[#F0F9FF] text-[#0369A1]"
+                : "border-[#E2E8F0] bg-[#F8FAFC] text-[#64748B]"
+            }`}
+          >
+            <span>
+              {externalArticle.status === "extracted" ? "📄 " : "ℹ "}
+              {externalSummary}
+            </span>
+            {safeExternalUrl && (
+              <a
+                href={safeExternalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="shrink-0 font-bold underline hover:text-[#0F172A]"
+              >
+                外链原文 ↗
+              </a>
+            )}
+          </div>
+        )}
+
         {/* Title & Author */}
         <h3 className="mb-2.5 line-clamp-2 text-[15px] font-extrabold leading-snug text-[#1E293B]">
           <a
@@ -329,7 +365,11 @@ export function RatingCard({
             {expanded ? "收起详情 ▲" : "展开完整指标 ▼"}
           </button>
           <div className="flex items-center gap-3">
-            <span>X Article 长文</span>
+            <span>
+              {externalArticle?.status === "extracted"
+                ? `外链长文 · ${externalArticle.domain}`
+                : "X Article 长文"}
+            </span>
             <a
               href={rating.url}
               target="_blank"

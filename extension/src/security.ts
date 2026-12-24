@@ -15,6 +15,10 @@ import {
   type RuntimeRequest,
   type SettingsUpdatedBroadcast,
 } from "./types";
+import {
+  sanitizeExternalArticleMeta,
+  type ExternalArticleMeta,
+} from "../../web/src/shared/external-article";
 import { resolveRecordScore, SCORING_VERSION } from "../../web/src/shared/scoring";
 
 const TWEET_ID_REGEX = /^\d{15,22}$/;
@@ -594,6 +598,13 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     return null;
   }
 
+  let externalArticle: ExternalArticleMeta | undefined;
+  if (raw.external_article !== undefined && raw.external_article !== null) {
+    const validatedExt = sanitizeExternalArticleMeta(raw.external_article);
+    if (!validatedExt) return null;
+    externalArticle = validatedExt;
+  }
+
   return {
     tweet_id: raw.tweet_id,
     url: raw.url,
@@ -617,6 +628,7 @@ export function validateRatingRecord(raw: unknown): RatingRecord | null {
     model: raw.model,
     rated_at: raw.rated_at,
     expires_at: raw.expires_at,
+    ...(externalArticle ? { external_article: externalArticle } : {}),
   };
 }
 

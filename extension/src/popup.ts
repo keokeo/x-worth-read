@@ -1,6 +1,13 @@
 import { BYOK_SECRETS_KEY, readByokSecrets } from "./byok";
 import { formatCompactCount, parseTagListInput } from "./dom-utils";
 import {
+  buildQueueItemMarkdownNote,
+  buildSafeMarkdownFilename,
+  copyMarkdownText,
+  downloadMarkdownFile,
+  extractPastedHtmlToMarkdownNote,
+} from "./markdown-export";
+import {
   buildCanonicalTweetUrl,
   buildSafeBackendUrl,
   sanitizeBackendOrigin,
@@ -18,6 +25,7 @@ import {
   type RuntimeRequest,
   type RuntimeResponse,
 } from "./types";
+import { formatExternalArticleSummary } from "../../web/src/shared/external-article";
 import {
   ACTION_LABELS,
   GRADE_COLORS,
@@ -217,6 +225,7 @@ export interface RenderQueueDomOptions {
   onRemove: (item: QueueItem) => void;
   onOpenUrl: (url: string) => void;
   onInvalidUrl: (message: string) => void;
+  onExportMarkdown?: (item: QueueItem) => void;
 }
 
 function createEl<K extends keyof HTMLElementTagNameMap>(
@@ -308,6 +317,18 @@ export function renderQueueItemsDom(
       if (penaltySummary) {
         card.appendChild(createEl("div", "q-penalty", `⚠ ${penaltySummary}`));
       }
+      const extMeta = item.rating.external_article ?? null;
+      const extSummary = formatExternalArticleSummary(extMeta);
+      if (extSummary && extMeta) {
+        const isExtracted = extMeta.status === "extracted";
+        card.appendChild(
+          createEl(
+            "div",
+            isExtracted ? "q-ext" : "q-ext degraded",
+            `${isExtracted ? "📄 " : "ℹ "}${extSummary}`
+          )
+        );
+      }
     } else {
       const metricsLine = formatMetricsLine(item);
       if (metricsLine) {
@@ -342,6 +363,15 @@ export function renderQueueItemsDom(
         options.onOpenUrl(safeDetailUrl);
       });
       actions.appendChild(detailBtn);
+
+      if (options.onExportMarkdown) {
+        const exportBtn = createEl("button", "item-btn", "导出 MD");
+        exportBtn.type = "button";
+        exportBtn.addEventListener("click", () => {
+          options.onExportMarkdown?.(item);
+        });
+        actions.appendChild(exportBtn);
+      }
     } else {
       const rateBtn = createEl(
         "button",
@@ -555,9 +585,42 @@ export async function submitByokClearFromForm(
 
 function initPopup(): void {
   const tabQueue = document.getElementById("tabQueue") as HTMLButtonElement | null;
+  const tabExport = document.getElementById("tabExport") as HTMLButtonElement | null;
   const tabSettings = document.getElementById("tabSettings") as HTMLButtonElement | null;
   const panelQueue = document.getElementById("panelQueue") as HTMLElement | null;
+  const panelExport = document.getElementById("panelExport") as HTMLElement | null;
   const panelSettings = document.getElementById("panelSettings") as HTMLElement | null;
+
+  const exportQueueSelect = document.getElementById(
+    "exportQueueSelect"
+  ) as HTMLSelectElement | null;
+  const exportSourceUrlInput = document.getElementById(
+    "exportSourceUrl"
+  ) as HTMLInputElement | null;
+  const exportHtmlInput = document.getElementById(
+    "exportHtmlInput"
+  ) as HTMLTextAreaElement | null;
+  const extractMarkdownBtn = document.getElementById(
+    "extractMarkdownBtn"
+  ) as HTMLButtonElement | null;
+  const copyMarkdownBtn = document.getElementById(
+    "copyMarkdownBtn"
+  ) as HTMLButtonElement | null;
+  const downloadMarkdownBtn = document.getElementById(
+    "downloadMarkdownBtn"
+  ) as HTMLButtonElement | null;
+  const clearExportBtn = document.getElementById(
+    "clearExportBtn"
+  ) as HTMLButtonElement | null;
+  const exportMetaEl = document.getElementById(
+    "exportMeta"
+  ) as HTMLDivElement | null;
+  const exportPreviewEl = document.getElementById(
+    "exportPreview"
+  ) as HTMLTextAreaElement | null;
+  const exportStatusEl = document.getElementById(
+    "exportStatus"
+  ) as HTMLDivElement | null;
 
   const batchRateBtn = document.getElementById("batchRateBtn") as HTMLButtonElement | null;
   const clearRatedBtn = document.getElementById("clearRatedBtn") as HTMLButtonElement | null;
@@ -622,19 +685,103 @@ function initPopup(): void {
   let cancelDelayResolver: (() => void) | null = null;
   const itemErrors = new Map<string, string>();
 
+  let currentExportMarkdown = "";
+  let currentExportFilename = "x-worthread-note.md";
+
   function setBanner(tone: BannerTone | null, text = ""): void {
     queueBanner!.className = tone ? `banner visible ${tone}` : "banner";
     queueBanner!.textContent = text;
   }
 
-  function setActiveTab(tab: "queue" | "settings"): void {
+  function setActiveTab(tab: "queue" | "export" | "settings"): void {
     const isQueue = tab === "queue";
+    const isExport = tab === "export";
+    const isSettings = tab === "settings";
     tabQueue!.classList.toggle("active", isQueue);
     tabQueue!.setAttribute("aria-selected", String(isQueue));
-    tabSettings!.classList.toggle("active", !isQueue);
-    tabSettings!.setAttribute("aria-selected", String(!isQueue));
+    tabExport?.classList.toggle("active", isExport);
+    tabExport?.setAttribute("aria-selected", String(isExport));
+    tabSettings!.classList.toggle("active", isSettings);
+    tabSettings!.setAttribute("aria-selected", String(isSettings));
     panelQueue!.classList.toggle("active", isQueue);
-    panelSettings!.classList.toggle("active", !isQueue);
+    panelExport?.classList.toggle("active", isExport);
+    panelSettings!.classList.toggle("active", isSettings);
+  }
+
+  function setExportStatus(text: string, isError = false): void {
+    if (!exportStatusEl) return;
+    exportStatusEl.style.color = isError ? STATUS_ERROR_COLOR : STATUS_OK_COLOR;
+    exportStatusEl.textContent = text;
+  }
+
+  function setExportResult(markdown: string, filename: string, metaText?: string): void {
+    currentExportMarkdown = markdown;
+    currentExportFilename = filename;
+    if (exportPreviewEl) {
+      exportPreviewEl.value = markdown;
+    }
+    if (copyMarkdownBtn) {
+      copyMarkdownBtn.disabled = markdown.length === 0;
+    }
+    if (downloadMarkdownBtn) {
+      downloadMarkdownBtn.disabled = markdown.length === 0;
+    }
+    if (exportMetaEl) {
+      if (metaText) {
+        exportMetaEl.className = "export-meta visible";
+        exportMetaEl.textContent = metaText;
+      } else {
+        exportMetaEl.className = "export-meta";
+        exportMetaEl.textContent = "";
+      }
+    }
+  }
+
+  function syncExportQueueOptions(): void {
+    if (!exportQueueSelect) return;
+    const prevValue = exportQueueSelect.value;
+    exportQueueSelect.replaceChildren();
+    const noneOpt = createEl("option", undefined, "仅提纯粘贴的外链网页 HTML");
+    noneOpt.value = "";
+    exportQueueSelect.appendChild(noneOpt);
+    for (const item of queueItems) {
+      const title = pickBetterTitle(item.rating?.title, item.titleOrExcerpt, "X 长文");
+      const gradeTag = item.status === "rated" && item.rating ? `[${item.rating.grade}] ` : "";
+      const opt = createEl("option", undefined, `${gradeTag}${title.slice(0, 38)}`);
+      opt.value = item.tweetId;
+      exportQueueSelect.appendChild(opt);
+    }
+    if (prevValue && queueItems.some((i) => i.tweetId === prevValue)) {
+      exportQueueSelect.value = prevValue;
+    }
+  }
+
+  function exportQueueItemToWorkbench(item: QueueItem): void {
+    const note = buildQueueItemMarkdownNote(item);
+    const title = pickBetterTitle(item.rating?.title, item.titleOrExcerpt, "X 长文");
+    const filename = buildSafeMarkdownFilename(title, item.tweetId);
+    if (exportQueueSelect) {
+      exportQueueSelect.value = item.tweetId;
+    }
+    if (exportSourceUrlInput && item.rating?.external_article?.url) {
+      exportSourceUrlInput.value = item.rating.external_article.url;
+    }
+    const extSummary = formatExternalArticleSummary(item.rating?.external_article);
+    setExportResult(
+      note,
+      filename,
+      extSummary
+        ? `已生成推文评级笔记 · ${extSummary}（可粘贴外链 HTML 合并全文）`
+        : "已生成推文评级笔记（可粘贴外链 HTML 本地 webxtract 提纯合并全文）"
+    );
+    setActiveTab("export");
+    void copyMarkdownText(note).then((copied) => {
+      setExportStatus(
+        copied
+          ? "已复制干净 Markdown 笔记到剪贴板 ✓"
+          : "已生成干净 Markdown 笔记，可点击复制或下载 .md ✓"
+      );
+    });
   }
 
   function updateControls(): void {
@@ -659,6 +806,7 @@ function initPopup(): void {
 
   function renderQueue(): void {
     updateControls();
+    syncExportQueueOptions();
     renderQueueItemsDom(queueList!, {
       items: queueItems,
       apiBaseUrl: currentSettings.apiBaseUrl,
@@ -679,6 +827,9 @@ function initPopup(): void {
       },
       onInvalidUrl: (msg) => {
         setBanner("error", msg);
+      },
+      onExportMarkdown: (item) => {
+        exportQueueItemToWorkbench(item);
       },
     });
   }
@@ -904,7 +1055,86 @@ function initPopup(): void {
   }
 
   tabQueue.addEventListener("click", () => setActiveTab("queue"));
+  tabExport?.addEventListener("click", () => setActiveTab("export"));
   tabSettings.addEventListener("click", () => setActiveTab("settings"));
+
+  extractMarkdownBtn?.addEventListener("click", async () => {
+    const selectedId = exportQueueSelect?.value || "";
+    const matchedItem = selectedId
+      ? queueItems.find((item) => item.tweetId === selectedId) ?? null
+      : null;
+    const html = exportHtmlInput?.value ?? "";
+    const sourceUrl = exportSourceUrlInput?.value ?? "";
+
+    // Allow 1-click export of a selected queue item even without pasted HTML
+    if (!html.trim() && matchedItem) {
+      exportQueueItemToWorkbench(matchedItem);
+      return;
+    }
+
+    extractMarkdownBtn.disabled = true;
+    extractMarkdownBtn.textContent = "提纯中...";
+    setExportStatus("");
+    try {
+      const res = await extractPastedHtmlToMarkdownNote({
+        html,
+        sourceUrl,
+        queueItem: matchedItem,
+      });
+      if (!res.ok) {
+        setExportStatus(res.message, true);
+        return;
+      }
+      const ext = res.extracted;
+      const metaParts = [
+        ext.domain || ext.site || "本地 HTML",
+        ext.title,
+        `约 ${ext.wordCount} 词`,
+      ];
+      if (ext.codeBlockCount > 0) {
+        metaParts.push(`${ext.codeBlockCount} 个代码块`);
+      }
+      metaParts.push(`${ext.parseTimeMs}ms`);
+      const filename = buildSafeMarkdownFilename(
+        ext.title,
+        matchedItem?.tweetId ?? "article"
+      );
+      setExportResult(
+        res.noteMarkdown,
+        filename,
+        `已本地提纯：${metaParts.join(" · ")}`
+      );
+      setExportStatus("本地 webxtract 提纯完成，可复制或下载 .md ✓");
+    } finally {
+      extractMarkdownBtn.disabled = false;
+      extractMarkdownBtn.textContent = "提纯 Markdown";
+    }
+  });
+
+  copyMarkdownBtn?.addEventListener("click", async () => {
+    if (!currentExportMarkdown) return;
+    const copied = await copyMarkdownText(currentExportMarkdown);
+    setExportStatus(
+      copied
+        ? "已复制干净 Markdown 到剪贴板 ✓"
+        : "剪贴板不可用，请点击「下载 .md」保存",
+      !copied
+    );
+  });
+
+  downloadMarkdownBtn?.addEventListener("click", () => {
+    if (!currentExportMarkdown) return;
+    downloadMarkdownFile(currentExportFilename, currentExportMarkdown);
+    setExportStatus(`已下载 ${currentExportFilename} ✓`);
+  });
+
+  clearExportBtn?.addEventListener("click", () => {
+    if (exportHtmlInput) exportHtmlInput.value = "";
+    if (exportSourceUrlInput) exportSourceUrlInput.value = "";
+    if (exportQueueSelect) exportQueueSelect.value = "";
+    setExportResult("", "x-worthread-note.md");
+    setExportStatus("");
+  });
 
   batchRateBtn.addEventListener("click", () => {
     if (isBatchRunning) {

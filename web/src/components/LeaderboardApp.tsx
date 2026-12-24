@@ -187,7 +187,7 @@ export function LeaderboardApp({
                 贴任意 X 长文链接，立刻测值不值得读
               </h2>
               <p className="text-xs text-[#64748B]">
-                仅支持 X 长文（X Article），普通推文与长贴不参与评级；已缓存文章无限次秒回，新评免费 5 篇/天
+                支持 X 长文（X Article）及含外部博客/文章链接的推文（自动提纯深读外链正文）；已缓存文章无限次秒回，新评免费 5 篇/天
               </p>
             </div>
             <div className="flex items-center gap-2 text-xs font-semibold text-[#475569]">
