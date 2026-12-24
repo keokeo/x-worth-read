@@ -11,7 +11,12 @@ import {
   MAX_LOCAL_HTML_INPUT_BYTES,
 } from "../markdown-export";
 import { showFloatingRatingCard } from "../overlay";
-import { renderQueueItemsDom } from "../popup";
+import {
+  createExportSourceUrlController,
+  initPopup,
+  renderQueueItemsDom,
+  resolveAutoSourceUrlForQueueItem,
+} from "../popup";
 import { validateRatingRecord } from "../security";
 import type { QueueItem, RatingRecord } from "../types";
 
@@ -356,5 +361,443 @@ describe("Extension external_article schema validation, XSS-safe rendering, and 
     // popup.html loads module script externally with zero inline JS code
     expect(popupHtmlSrc).toContain('<script type="module" src="popup.js"></script>');
     expect(popupHtmlSrc).not.toMatch(/<script[^>]*>[\s\S]*\S[\s\S]*<\/script>/i);
+  });
+});
+
+describe("Popup export workbench source URL auto-sync vs manual override regression", () => {
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const originalChrome = (globalThis as { chrome?: unknown }).chrome;
+
+  afterEach(() => {
+    if (originalDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+    if (originalChrome === undefined) {
+      delete (globalThis as { chrome?: unknown }).chrome;
+    } else {
+      (globalThis as { chrome?: unknown }).chrome = originalChrome;
+    }
+  });
+
+  const ITEM_B_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Rust Async Cancellation Pitfalls</title>
+  <meta property="og:site_name" content="Beta Engineering" />
+</head>
+<body>
+  <article>
+    <h1>Rust Async Cancellation Pitfalls</h1>
+    <p>Dropping a future across an await point can leave partially written buffers or orphaned locks if cancellation safety is ignored.</p>
+    <p>Prefer cancel-safe primitives and explicit state machines when multiplexing channels in Tokio select loops.</p>
+  </article>
+</body>
+</html>`;
+
+  function makeItem(params: {
+    tweetId: string;
+    title: string;
+    externalUrl?: string | null;
+    domain?: string;
+    site?: string;
+  }): QueueItem {
+    const base = makeRatedItem({
+      tweet_id: params.tweetId,
+      url: `https://x.com/author_${params.tweetId}/status/${params.tweetId}`,
+      author_handle: `author_${params.tweetId}`,
+      title: params.title,
+      external_article: params.externalUrl
+        ? {
+            status: "extracted",
+            url: params.externalUrl,
+            domain: params.domain ?? new URL(params.externalUrl).hostname,
+            title: params.title,
+            site: params.site ?? null,
+            authors: ["Author"],
+            published_at: "2026-10-01",
+            word_count: 1100,
+            is_article: true,
+            char_len: 5000,
+            truncated: false,
+          }
+        : null,
+    });
+    return {
+      ...base,
+      tweetId: params.tweetId,
+      authorHandle: `author_${params.tweetId}`,
+      titleOrExcerpt: params.title,
+      url: `https://x.com/i/web/status/${params.tweetId}`,
+    };
+  }
+
+  class FakePopupEl {
+    tagName: string;
+    id = "";
+    className = "";
+    type = "";
+    title = "";
+    value = "";
+    checked = false;
+    disabled = false;
+    style: Record<string, string> = {};
+    attributes = new Map<string, string>();
+    children: FakePopupEl[] = [];
+    listeners = new Map<string, Array<(e?: unknown) => unknown>>();
+    classSet = new Set<string>();
+    private _text = "";
+
+    constructor(tagName: string, id = "") {
+      this.tagName = tagName.toUpperCase();
+      this.id = id;
+    }
+
+    get textContent(): string {
+      return this._text + this.children.map((c) => c.textContent).join("");
+    }
+
+    set textContent(v: string) {
+      this._text = String(v);
+      this.children = [];
+    }
+
+    classList = {
+      toggle: (name: string, force?: boolean) => {
+        if (force === undefined) {
+          if (this.classSet.has(name)) {
+            this.classSet.delete(name);
+            return false;
+          }
+          this.classSet.add(name);
+          return true;
+        }
+        if (force) this.classSet.add(name);
+        else this.classSet.delete(name);
+        return force;
+      },
+      contains: (name: string) => this.classSet.has(name),
+    };
+
+    appendChild(child: FakePopupEl): FakePopupEl {
+      this.children.push(child);
+      return child;
+    }
+
+    replaceChildren(...nodes: FakePopupEl[]) {
+      this.children = [...nodes];
+    }
+
+    setAttribute(k: string, v: string) {
+      this.attributes.set(k, v);
+    }
+
+    getAttribute(k: string): string | null {
+      return this.attributes.get(k) ?? null;
+    }
+
+    addEventListener(type: string, cb: (e?: unknown) => unknown) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(cb);
+      this.listeners.set(type, list);
+    }
+
+    async dispatch(type: string): Promise<void> {
+      const list = this.listeners.get(type) ?? [];
+      for (const cb of list) {
+        await cb({ type, target: this });
+      }
+    }
+
+    findButtonsByText(label: string): FakePopupEl[] {
+      const out: FakePopupEl[] = [];
+      const walk = (node: FakePopupEl) => {
+        if (node.tagName === "BUTTON" && node.textContent === label) {
+          out.push(node);
+        }
+        for (const child of node.children) walk(child);
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  async function mountPopupWithQueue(items: QueueItem[]) {
+    const ids = [
+      ["tabQueue", "button"],
+      ["tabExport", "button"],
+      ["tabSettings", "button"],
+      ["panelQueue", "section"],
+      ["panelExport", "section"],
+      ["panelSettings", "section"],
+      ["exportQueueSelect", "select"],
+      ["exportSourceUrl", "input"],
+      ["exportHtmlInput", "textarea"],
+      ["extractMarkdownBtn", "button"],
+      ["copyMarkdownBtn", "button"],
+      ["downloadMarkdownBtn", "button"],
+      ["clearExportBtn", "button"],
+      ["exportMeta", "div"],
+      ["exportPreview", "textarea"],
+      ["exportStatus", "div"],
+      ["batchRateBtn", "button"],
+      ["clearRatedBtn", "button"],
+      ["clearAllBtn", "button"],
+      ["queueBoardBtn", "button"],
+      ["queueBanner", "div"],
+      ["queueList", "div"],
+      ["apiBaseUrl", "input"],
+      ["followedTags", "input"],
+      ["blockedTags", "input"],
+      ["autoCollectFromFeed", "input"],
+      ["byokGeminiApiKey", "input"],
+      ["byokGeminiModel", "input"],
+      ["clearByokBtn", "button"],
+      ["byokModeBadge", "span"],
+      ["saveBtn", "button"],
+      ["openBoardBtn", "button"],
+      ["status", "div"],
+    ] as const;
+
+    const elements = new Map<string, FakePopupEl>();
+    for (const [id, tag] of ids) {
+      elements.set(id, new FakePopupEl(tag, id));
+    }
+
+    (globalThis as { document?: unknown }).document = {
+      getElementById: (id: string) => elements.get(id) ?? null,
+      createElement: (tag: string) => new FakePopupEl(tag),
+    };
+
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        sync: {
+          get: vi.fn(async () => ({})),
+          set: vi.fn(async () => undefined),
+        },
+        local: {
+          get: vi.fn(async () => ({})),
+        },
+        onChanged: {
+          addListener: vi.fn(),
+        },
+      },
+      runtime: {
+        lastError: undefined,
+        sendMessage: vi.fn((req: { type: string }, cb: (res: unknown) => void) => {
+          if (req.type === "GET_QUEUE") {
+            cb({ ok: true, items });
+            return;
+          }
+          cb({ ok: true });
+        }),
+      },
+      tabs: {
+        create: vi.fn(),
+      },
+    };
+
+    initPopup();
+    // Flush initial async loadSettings() / loadQueue() microtasks
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    return {
+      el: (id: string) => elements.get(id)!,
+    };
+  }
+
+  it("ExportSourceUrlController distinguishes auto-synced URLs from manual overrides across item switches and deselection", () => {
+    const itemA = makeItem({
+      tweetId: "2126661354790798011",
+      title: "Article A",
+      externalUrl: "https://alpha.example.com/posts/item-a",
+    });
+    const itemB = makeItem({
+      tweetId: "2126661354790798022",
+      title: "Article B",
+      externalUrl: "https://beta.example.com/posts/item-b",
+    });
+    const itemNoExt = makeItem({
+      tweetId: "2126661354790798033",
+      title: "Pure X Article C",
+      externalUrl: null,
+    });
+
+    expect(resolveAutoSourceUrlForQueueItem(itemA)).toBe("https://alpha.example.com/posts/item-a");
+    expect(resolveAutoSourceUrlForQueueItem(itemNoExt)).toBe("");
+    expect(resolveAutoSourceUrlForQueueItem(null)).toBe("");
+
+    const ctrl = createExportSourceUrlController();
+    const input = { value: "" };
+
+    // Auto-fill A -> switch to B -> switch to C (no external URL) -> deselect
+    ctrl.syncForSelection(itemA, input);
+    expect(input.value).toBe("https://alpha.example.com/posts/item-a");
+    expect(ctrl.getState().mode).toBe("auto");
+
+    ctrl.syncForSelection(itemB, input);
+    expect(input.value).toBe("https://beta.example.com/posts/item-b");
+    expect(ctrl.getState().mode).toBe("auto");
+
+    ctrl.syncForSelection(itemNoExt, input);
+    expect(input.value).toBe("");
+    expect(ctrl.getState().mode).toBe("auto");
+
+    ctrl.syncForSelection(itemA, input);
+    expect(input.value).toBe("https://alpha.example.com/posts/item-a");
+
+    ctrl.syncForSelection(null, input);
+    expect(input.value).toBe("");
+    expect(ctrl.getState().mode).toBe("auto");
+
+    // Manual override persists across switches until user clears or resets
+    ctrl.syncForSelection(itemA, input);
+    input.value = "https://custom.example.org/manual";
+    ctrl.onUserInput(input.value);
+    expect(ctrl.getState().mode).toBe("manual");
+
+    ctrl.syncForSelection(itemB, input);
+    expect(input.value).toBe("https://custom.example.org/manual");
+
+    ctrl.syncForSelection(null, input);
+    expect(input.value).toBe("https://custom.example.org/manual");
+
+    // User clears input -> returns to auto-sync mode
+    input.value = "";
+    ctrl.onUserInput(input.value);
+    expect(ctrl.getState().mode).toBe("auto");
+
+    ctrl.syncForSelection(itemB, input);
+    expect(input.value).toBe("https://beta.example.com/posts/item-b");
+  });
+
+  it("switches from item A to item B (and item without external URL / deselection) without leaking A's stale URL into exported Markdown", async () => {
+    const itemA = makeItem({
+      tweetId: "2126661354790798011",
+      title: "Zero-Downtime Postgres Migrations",
+      externalUrl: "https://alpha.example.com/posts/item-a",
+      site: "Alpha Systems",
+    });
+    const itemB = makeItem({
+      tweetId: "2126661354790798022",
+      title: "Rust Async Cancellation Pitfalls",
+      externalUrl: "https://beta.example.com/posts/item-b",
+      site: "Beta Engineering",
+    });
+    const itemC = makeItem({
+      tweetId: "2126661354790798033",
+      title: "Pure X Longform Without External Link",
+      externalUrl: null,
+    });
+
+    const { el } = await mountPopupWithQueue([itemA, itemB, itemC]);
+    const queueList = el("queueList");
+    const selectEl = el("exportQueueSelect");
+    const sourceUrlEl = el("exportSourceUrl");
+    const htmlInputEl = el("exportHtmlInput");
+    const extractBtn = el("extractMarkdownBtn");
+    const previewEl = el("exportPreview");
+
+    // 1. Click "导出 MD" on item A -> auto-fills A's URL
+    const exportButtons = queueList.findButtonsByText("导出 MD");
+    expect(exportButtons.length).toBe(3);
+    await exportButtons[0]!.dispatch("click");
+    expect(selectEl.value).toBe(itemA.tweetId);
+    expect(sourceUrlEl.value).toBe("https://alpha.example.com/posts/item-a");
+
+    // 2. Switch dropdown to item B -> source URL auto-syncs to B's URL
+    selectEl.value = itemB.tweetId;
+    await selectEl.dispatch("change");
+    expect(sourceUrlEl.value).toBe("https://beta.example.com/posts/item-b");
+
+    // 3. Paste B's HTML and export -> Markdown attributes to B, NOT A
+    htmlInputEl.value = ITEM_B_HTML;
+    await extractBtn.dispatch("click");
+    expect(previewEl.value).toContain("# Rust Async Cancellation Pitfalls");
+    expect(previewEl.value).toContain(`- **原推文**：https://x.com/i/web/status/${itemB.tweetId}`);
+    expect(previewEl.value).toContain("- **外链原文**：https://beta.example.com/posts/item-b");
+    expect(previewEl.value).not.toContain("alpha.example.com");
+    expect(previewEl.value).not.toContain(itemA.tweetId);
+
+    // 4. Switch dropdown to item C (no external URL) -> clears stale B URL
+    selectEl.value = itemC.tweetId;
+    await selectEl.dispatch("change");
+    expect(sourceUrlEl.value).toBe("");
+
+    htmlInputEl.value = ITEM_B_HTML;
+    await extractBtn.dispatch("click");
+    expect(previewEl.value).toContain(`- **原推文**：https://x.com/i/web/status/${itemC.tweetId}`);
+    expect(previewEl.value).not.toContain("beta.example.com");
+    expect(previewEl.value).not.toContain("alpha.example.com");
+    expect(previewEl.value).not.toContain("- **外链原文**：");
+
+    // 5. Select item A again, then deselect ("") -> clears stale A URL
+    selectEl.value = itemA.tweetId;
+    await selectEl.dispatch("change");
+    expect(sourceUrlEl.value).toBe("https://alpha.example.com/posts/item-a");
+
+    selectEl.value = "";
+    await selectEl.dispatch("change");
+    expect(sourceUrlEl.value).toBe("");
+
+    htmlInputEl.value = ITEM_B_HTML;
+    await extractBtn.dispatch("click");
+    expect(previewEl.value).toContain("# Rust Async Cancellation Pitfalls");
+    expect(previewEl.value).not.toContain("alpha.example.com");
+    expect(previewEl.value).not.toContain(itemA.tweetId);
+    expect(previewEl.value).not.toContain("- **原推文**：");
+    expect(previewEl.value).not.toContain("- **外链原文**：");
+  });
+
+  it("preserves manually typed custom source URL override when switching queue items and exports it in Markdown", async () => {
+    const itemA = makeItem({
+      tweetId: "2126661354790798011",
+      title: "Article A",
+      externalUrl: "https://alpha.example.com/posts/item-a",
+    });
+    const itemB = makeItem({
+      tweetId: "2126661354790798022",
+      title: "Article B",
+      externalUrl: "https://beta.example.com/posts/item-b",
+    });
+
+    const { el } = await mountPopupWithQueue([itemA, itemB]);
+    const selectEl = el("exportQueueSelect");
+    const sourceUrlEl = el("exportSourceUrl");
+    const htmlInputEl = el("exportHtmlInput");
+    const extractBtn = el("extractMarkdownBtn");
+    const clearBtn = el("clearExportBtn");
+    const previewEl = el("exportPreview");
+
+    // Select item A (auto-filled)
+    selectEl.value = itemA.tweetId;
+    await selectEl.dispatch("change");
+    expect(sourceUrlEl.value).toBe("https://alpha.example.com/posts/item-a");
+
+    // User manually overrides source URL
+    sourceUrlEl.value = "https://custom.example.org/manual-override";
+    await sourceUrlEl.dispatch("input");
+
+    // Switching dropdown to item B must keep user's custom URL
+    selectEl.value = itemB.tweetId;
+    await selectEl.dispatch("change");
+    expect(sourceUrlEl.value).toBe("https://custom.example.org/manual-override");
+
+    // Exported Markdown uses the custom URL override alongside item B's tweet metadata
+    htmlInputEl.value = ITEM_B_HTML;
+    await extractBtn.dispatch("click");
+    expect(previewEl.value).toContain("- **外链原文**：https://custom.example.org/manual-override");
+    expect(previewEl.value).toContain(`- **原推文**：https://x.com/i/web/status/${itemB.tweetId}`);
+    expect(previewEl.value).not.toContain("alpha.example.com");
+    expect(previewEl.value).not.toContain("https://beta.example.com/posts/item-b");
+
+    // Clicking "清空" resets manual override so subsequent selections auto-sync again
+    await clearBtn.dispatch("click");
+    expect(sourceUrlEl.value).toBe("");
+    selectEl.value = itemB.tweetId;
+    await selectEl.dispatch("change");
+    expect(sourceUrlEl.value).toBe("https://beta.example.com/posts/item-b");
   });
 });

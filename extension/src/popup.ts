@@ -25,7 +25,10 @@ import {
   type RuntimeRequest,
   type RuntimeResponse,
 } from "./types";
-import { formatExternalArticleSummary } from "../../web/src/shared/external-article";
+import {
+  formatExternalArticleSummary,
+  sanitizeSafeExternalUrl,
+} from "../../web/src/shared/external-article";
 import {
   ACTION_LABELS,
   GRADE_COLORS,
@@ -583,7 +586,112 @@ export async function submitByokClearFromForm(
   return res;
 }
 
-function initPopup(): void {
+export type ExportSourceUrlMode = "auto" | "manual";
+
+export interface ExportSourceUrlSnapshot {
+  mode: ExportSourceUrlMode;
+  lastAutoSyncedUrl: string;
+  lastSyncedTweetId: string;
+}
+
+/**
+ * 解析队列条目对应的自动同步来源 URL：
+ * - 有外链原文 URL 且通过安全协议校验时返回该外链 URL；
+ * - 未关联队列条目或条目无外链时返回空串（清空上一条自动填入的旧链接，防止跨条目误归因）。
+ */
+export function resolveAutoSourceUrlForQueueItem(
+  item: QueueItem | null | undefined
+): string {
+  const raw = item?.rating?.external_article?.url;
+  if (!raw) return "";
+  return sanitizeSafeExternalUrl(raw) ?? "";
+}
+
+export interface ExportSourceUrlController {
+  onUserInput(currentValue: string): ExportSourceUrlSnapshot;
+  syncForSelection(
+    item: QueueItem | null | undefined,
+    input: { value: string } | null
+  ): ExportSourceUrlSnapshot;
+  reset(): ExportSourceUrlSnapshot;
+  getState(): ExportSourceUrlSnapshot;
+}
+
+/**
+ * 区分「随选中队列条目自动同步的来源 URL」与「用户手动编辑覆盖的来源 URL」：
+ * - 自动同步状态下切换下拉条目、取消选择或重新导出另一条时，自动更新为新条目的外链 URL 或清空；
+ * - 用户手动填写自定义 URL 后进入 manual 模式，切换队列条目时保留用户手填值；
+ * - 用户主动清空输入框或点击「清空」时恢复 auto 模式。
+ */
+export function createExportSourceUrlController(): ExportSourceUrlController {
+  let mode: ExportSourceUrlMode = "auto";
+  let lastAutoSyncedUrl = "";
+  let lastSyncedTweetId = "";
+
+  const snapshot = (): ExportSourceUrlSnapshot => ({
+    mode,
+    lastAutoSyncedUrl,
+    lastSyncedTweetId,
+  });
+
+  return {
+    onUserInput(currentValue: string): ExportSourceUrlSnapshot {
+      const trimmed = currentValue.trim();
+      if (trimmed.length === 0) {
+        mode = "auto";
+        lastAutoSyncedUrl = "";
+      } else if (lastAutoSyncedUrl.length > 0 && trimmed === lastAutoSyncedUrl) {
+        mode = "auto";
+      } else {
+        mode = "manual";
+      }
+      return snapshot();
+    },
+
+    syncForSelection(
+      item: QueueItem | null | undefined,
+      input: { value: string } | null
+    ): ExportSourceUrlSnapshot {
+      const nextTweetId = item?.tweetId ?? "";
+      const nextAutoUrl = resolveAutoSourceUrlForQueueItem(item);
+      lastSyncedTweetId = nextTweetId;
+
+      if (!input) {
+        if (mode === "auto") {
+          lastAutoSyncedUrl = nextAutoUrl;
+        }
+        return snapshot();
+      }
+
+      const trimmedCurrent = input.value.trim();
+      if (trimmedCurrent.length === 0) {
+        mode = "auto";
+      } else if (mode === "auto" && trimmedCurrent !== lastAutoSyncedUrl) {
+        mode = "manual";
+      }
+
+      if (mode === "auto") {
+        input.value = nextAutoUrl;
+        lastAutoSyncedUrl = nextAutoUrl;
+      }
+
+      return snapshot();
+    },
+
+    reset(): ExportSourceUrlSnapshot {
+      mode = "auto";
+      lastAutoSyncedUrl = "";
+      lastSyncedTweetId = "";
+      return snapshot();
+    },
+
+    getState(): ExportSourceUrlSnapshot {
+      return snapshot();
+    },
+  };
+}
+
+export function initPopup(): void {
   const tabQueue = document.getElementById("tabQueue") as HTMLButtonElement | null;
   const tabExport = document.getElementById("tabExport") as HTMLButtonElement | null;
   const tabSettings = document.getElementById("tabSettings") as HTMLButtonElement | null;
@@ -687,6 +795,11 @@ function initPopup(): void {
 
   let currentExportMarkdown = "";
   let currentExportFilename = "x-worthread-note.md";
+  const exportSourceUrlController = createExportSourceUrlController();
+
+  function syncExportSourceUrlForItem(item: QueueItem | null | undefined): void {
+    exportSourceUrlController.syncForSelection(item, exportSourceUrlInput);
+  }
 
   function setBanner(tone: BannerTone | null, text = ""): void {
     queueBanner!.className = tone ? `banner visible ${tone}` : "banner";
@@ -751,8 +864,14 @@ function initPopup(): void {
       opt.value = item.tweetId;
       exportQueueSelect.appendChild(opt);
     }
-    if (prevValue && queueItems.some((i) => i.tweetId === prevValue)) {
-      exportQueueSelect.value = prevValue;
+    const nextValue =
+      prevValue && queueItems.some((i) => i.tweetId === prevValue) ? prevValue : "";
+    exportQueueSelect.value = nextValue;
+    if (nextValue !== prevValue) {
+      const matchedItem = nextValue
+        ? queueItems.find((i) => i.tweetId === nextValue) ?? null
+        : null;
+      syncExportSourceUrlForItem(matchedItem);
     }
   }
 
@@ -763,9 +882,7 @@ function initPopup(): void {
     if (exportQueueSelect) {
       exportQueueSelect.value = item.tweetId;
     }
-    if (exportSourceUrlInput && item.rating?.external_article?.url) {
-      exportSourceUrlInput.value = item.rating.external_article.url;
-    }
+    syncExportSourceUrlForItem(item);
     const extSummary = formatExternalArticleSummary(item.rating?.external_article);
     setExportResult(
       note,
@@ -1058,11 +1175,26 @@ function initPopup(): void {
   tabExport?.addEventListener("click", () => setActiveTab("export"));
   tabSettings.addEventListener("click", () => setActiveTab("settings"));
 
+  exportQueueSelect?.addEventListener("change", () => {
+    const selectedId = exportQueueSelect.value || "";
+    const matchedItem = selectedId
+      ? queueItems.find((item) => item.tweetId === selectedId) ?? null
+      : null;
+    syncExportSourceUrlForItem(matchedItem);
+  });
+
+  exportSourceUrlInput?.addEventListener("input", () => {
+    exportSourceUrlController.onUserInput(exportSourceUrlInput.value);
+  });
+
   extractMarkdownBtn?.addEventListener("click", async () => {
     const selectedId = exportQueueSelect?.value || "";
     const matchedItem = selectedId
       ? queueItems.find((item) => item.tweetId === selectedId) ?? null
       : null;
+    if (exportSourceUrlController.getState().lastSyncedTweetId !== selectedId) {
+      syncExportSourceUrlForItem(matchedItem);
+    }
     const html = exportHtmlInput?.value ?? "";
     const sourceUrl = exportSourceUrlInput?.value ?? "";
 
@@ -1132,6 +1264,7 @@ function initPopup(): void {
     if (exportHtmlInput) exportHtmlInput.value = "";
     if (exportSourceUrlInput) exportSourceUrlInput.value = "";
     if (exportQueueSelect) exportQueueSelect.value = "";
+    exportSourceUrlController.reset();
     setExportResult("", "x-worthread-note.md");
     setExportStatus("");
   });
