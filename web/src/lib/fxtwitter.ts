@@ -1,3 +1,4 @@
+import { extractExternalArticleUrls } from "../shared/external-article";
 import { resolveFxArticleTitle } from "../shared/scoring";
 import { proxyFetch, type ProxyFetchOptions } from "./http";
 import type { FetchedTweet } from "./types";
@@ -42,6 +43,13 @@ interface FxTwitterBlock {
   text?: string;
 }
 
+interface FxTwitterFacet {
+  type?: string;
+  replacement?: string;
+  original?: string;
+  display?: string;
+}
+
 interface FxTwitterPayload {
   code?: number;
   message?: string;
@@ -55,6 +63,23 @@ interface FxTwitterPayload {
     replies?: number;
     retweets?: number;
     views?: number;
+    external?: {
+      url?: string;
+      display_url?: string;
+    };
+    card?: {
+      url?: string;
+    };
+    raw_text?: {
+      text?: string;
+      facets?: FxTwitterFacet[];
+    };
+    entities?: {
+      urls?: Array<{
+        expanded_url?: string;
+        url?: string;
+      }>;
+    };
     author?: {
       name?: string;
       screen_name?: string;
@@ -65,9 +90,47 @@ interface FxTwitterPayload {
       preview_text?: string;
       content?: {
         blocks?: FxTwitterBlock[];
+        entityMap?: unknown;
       };
     };
   };
+}
+
+function collectEntityUrls(tweet: NonNullable<FxTwitterPayload["tweet"]>): string[] {
+  const urls: string[] = [];
+  if (typeof tweet.external?.url === "string") urls.push(tweet.external.url);
+  if (typeof tweet.card?.url === "string") urls.push(tweet.card.url);
+
+  const facets = tweet.raw_text?.facets;
+  if (Array.isArray(facets)) {
+    for (const facet of facets) {
+      if (typeof facet?.replacement === "string") urls.push(facet.replacement);
+      if (typeof facet?.original === "string") urls.push(facet.original);
+    }
+  }
+
+  const entityUrls = tweet.entities?.urls;
+  if (Array.isArray(entityUrls)) {
+    for (const item of entityUrls) {
+      if (typeof item?.expanded_url === "string") urls.push(item.expanded_url);
+      if (typeof item?.url === "string") urls.push(item.url);
+    }
+  }
+
+  const entityMap = tweet.article?.content?.entityMap;
+  if (entityMap && typeof entityMap === "object") {
+    const entries = Array.isArray(entityMap)
+      ? entityMap
+      : Object.values(entityMap as Record<string, unknown>);
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as { value?: { data?: { url?: unknown } }; data?: { url?: unknown } };
+      const maybeUrl = rec.value?.data?.url ?? rec.data?.url;
+      if (typeof maybeUrl === "string") urls.push(maybeUrl);
+    }
+  }
+
+  return urls;
 }
 
 function resolveStageTimeout(requested: number | undefined, cap: number): number {
@@ -139,17 +202,24 @@ export async function fetchTweetFromFxTwitter(
   const articleTitle = (tweet.article?.title || "").trim();
   const articlePreview = (tweet.article?.preview_text || "").trim();
 
-  // Strictly require primary tweet.article (never treat Blue-V long posts,
-  // note_tweet/raw_text, or tweets quoting an article via tweet.quote as X Articles).
+  const fallbackText = (tweet.text || "").trim();
+  const externalUrls = extractExternalArticleUrls({
+    urls: collectEntityUrls(tweet),
+    text: fallbackText,
+    blocks: hasArticleBlocks ? blocks : undefined,
+  });
+
+  // Strictly require primary tweet.article OR an eligible external article link
+  // (never treat plain Blue-V long posts or tweets merely quoting an X Article
+  // without an external article link as eligible).
   const isArticle = Boolean(
     tweet.article &&
       (articleBody.length > 0 || articleTitle.length > 0 || articlePreview.length > 0)
   );
-  if (!isArticle) {
+  if (!isArticle && externalUrls.length === 0) {
     throw new NotLongFormError();
   }
 
-  const fallbackText = (tweet.text || "").trim();
   const content = (
     articleBody ||
     articlePreview ||
@@ -159,7 +229,9 @@ export async function fetchTweetFromFxTwitter(
 
   const authorHandle = (tweet.author?.screen_name || "unknown").trim();
   const authorName = (tweet.author?.name || authorHandle).trim();
-  const title = resolveFxArticleTitle(tweet.article, content);
+  const title = isArticle
+    ? resolveFxArticleTitle(tweet.article, content)
+    : resolveFxArticleTitle(null, fallbackText);
 
   return {
     tweet_id: tweetId,
@@ -170,6 +242,7 @@ export async function fetchTweetFromFxTwitter(
     title,
     content,
     is_article: isArticle,
+    ...(externalUrls.length > 0 ? { external_urls: externalUrls } : {}),
     created_at: tweet.created_at || null,
     metrics: {
       likes: toSafeCount(tweet.likes),

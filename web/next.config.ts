@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["pg", "undici"],
+  serverExternalPackages: ["pg", "undici", "webxtract"],
   poweredByHeader: false,
 };
 

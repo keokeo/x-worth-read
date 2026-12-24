@@ -1,4 +1,8 @@
 import type {
+  ExternalArticleMeta,
+  ExternalArticleStatus,
+} from "../../web/src/shared/external-article";
+import type {
   Layer1Metrics,
   RatingBreakdown,
   RatingGrade,
@@ -6,6 +10,10 @@ import type {
   ScoringVersion,
 } from "../../web/src/shared/scoring";
 
+export type {
+  ExternalArticleMeta,
+  ExternalArticleStatus,
+} from "../../web/src/shared/external-article";
 export type {
   Layer1Metrics,
   PenaltyType,
@@ -43,6 +51,8 @@ export interface RatingRecord {
   model: string;
   rated_at: string;
   expires_at: string;
+  /** 外链长文提纯深读元数据（可选，向后兼容旧版后端与缓存）。 */
+  external_article?: ExternalArticleMeta | null;
 }
 
 export interface ExtensionSettings {

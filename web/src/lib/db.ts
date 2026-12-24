@@ -3,6 +3,10 @@ import path from "node:path";
 import { DatabaseTimeoutError, withTimeout } from "./deadline";
 import { isPersistableRating } from "./layer1";
 import {
+  sanitizeExternalArticleMeta,
+  type ExternalArticleMeta,
+} from "../shared/external-article";
+import {
   LEGACY_V11_REPLY_FIELDS,
   mergeUpdatedMetrics,
   normalizePenalties,
@@ -187,6 +191,18 @@ interface RatingRow {
   expires_at: string;
   /** v1.2.3+ 新增可空列：互动数最近刷新时间；旧行为 NULL（读出时回退为 rated_at）。 */
   metrics_updated_at?: string | null;
+  /** 外链长文提纯深读元数据 JSON（可空，回滚安全）。 */
+  external_article_json?: string | null;
+}
+
+function parseStoredExternalArticle(raw: unknown): ExternalArticleMeta | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw !== "string") return null;
+  try {
+    return sanitizeExternalArticleMeta(JSON.parse(raw));
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -263,6 +279,10 @@ function rowToRecord(row: RatingRow): RatingRecord {
     rated_at: row.rated_at,
     expires_at: row.expires_at,
     metrics_updated_at: row.metrics_updated_at ?? row.rated_at,
+    ...(() => {
+      const ext = parseStoredExternalArticle(row.external_article_json);
+      return ext ? { external_article: ext } : {};
+    })(),
   };
 }
 
@@ -274,7 +294,7 @@ const RATING_WRITE_COLUMNS = [
   "tags_json", "verdict", "reply_sentiment", "unique_value",
   "replies_source", "replies_notice", "water_reply_count", "substantive_reply_count",
   "model", "usage_json", "rated_at", "expires_at", "penalties_json", "scoring_version",
-  "content_parts_json", "metrics_updated_at",
+  "content_parts_json", "metrics_updated_at", "external_article_json",
 ] as const;
 
 function buildRatingUpsertSql(placeholder: (index: number) => string): string {
@@ -303,6 +323,9 @@ function ratingWriteValues(record: RatingRecord, isArticle: boolean | number): u
     serializePenalties(record), SCORING_VERSION,
     record.breakdown.parts ? JSON.stringify(record.breakdown.parts) : null,
     record.metrics_updated_at ?? record.rated_at,
+    record.external_article
+      ? JSON.stringify(sanitizeExternalArticleMeta(record.external_article))
+      : null,
   ];
 }
 
@@ -478,7 +501,8 @@ export class SqliteStorage implements StorageBackend {
         penalties_json TEXT,
         scoring_version INTEGER,
         content_parts_json TEXT,
-        metrics_updated_at TEXT
+        metrics_updated_at TEXT,
+        external_article_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_ratings_grade_score ON ratings (grade, total_score DESC);
       CREATE INDEX IF NOT EXISTS idx_ratings_rated_at ON ratings (rated_at DESC);
@@ -515,6 +539,7 @@ export class SqliteStorage implements StorageBackend {
       ["scoring_version", "INTEGER"],
       ["content_parts_json", "TEXT"],
       ["metrics_updated_at", "TEXT"],
+      ["external_article_json", "TEXT"],
     ] as const) {
       if (!cols.some((c) => c.name === name)) {
         this.db.exec(`ALTER TABLE ratings ADD COLUMN ${name} ${type};`);
@@ -951,12 +976,14 @@ const PG_SCHEMA_SQL = `
     penalties_json TEXT,
     scoring_version INTEGER,
     content_parts_json TEXT,
-    metrics_updated_at TEXT
+    metrics_updated_at TEXT,
+    external_article_json TEXT
   );
   ALTER TABLE ratings ADD COLUMN IF NOT EXISTS penalties_json TEXT;
   ALTER TABLE ratings ADD COLUMN IF NOT EXISTS scoring_version INTEGER;
   ALTER TABLE ratings ADD COLUMN IF NOT EXISTS content_parts_json TEXT;
   ALTER TABLE ratings ADD COLUMN IF NOT EXISTS metrics_updated_at TEXT;
+  ALTER TABLE ratings ADD COLUMN IF NOT EXISTS external_article_json TEXT;
   CREATE INDEX IF NOT EXISTS idx_ratings_expires_at ON ratings (expires_at);
   CREATE INDEX IF NOT EXISTS idx_ratings_metrics_updated_at ON ratings (metrics_updated_at ASC);
   CREATE TABLE IF NOT EXISTS rate_limits (

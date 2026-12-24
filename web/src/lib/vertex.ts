@@ -8,6 +8,7 @@ import {
   normalizeAndClampModelRating,
   type NormalizedModelRating,
 } from "./layer1";
+import { EXTERNAL_MODEL_CHAR_BUDGET } from "../shared/external-article";
 import { buildModelUserPayload, buildScoringSystemPrompt } from "../shared/scoring";
 import type { FetchedTweet, ModelUsage } from "./types";
 
@@ -229,9 +230,13 @@ export async function rateTweetWithVertex(params: {
   }
 
   // Content only: no engagement metrics, no author (cold-start fairness).
+  // External-article deep-read content gets the 7,500-char high-signal budget.
   const userPayload = buildModelUserPayload({
     title: params.tweet.title,
     content: params.tweet.content,
+    ...(params.tweet.external_article?.status === "extracted"
+      ? { maxContentChars: EXTERNAL_MODEL_CHAR_BUDGET }
+      : {}),
   });
 
   const generationConfig: Record<string, unknown> = {

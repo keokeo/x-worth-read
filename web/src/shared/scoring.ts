@@ -652,14 +652,21 @@ export function computeLayer1Metrics(content: string, raw: RawMetricsInput): Lay
   );
 }
 
-/** >6000 字按 head 3000 + mid 1500 + tail 1500 截断，控制单篇成本。 */
-export function truncateContentForModel(text: string): { text: string; truncated: boolean } {
+/** >maxChars 字按 head/mid/tail 截断（默认 6000 字，控制单篇成本）。 */
+export function truncateContentForModel(
+  text: string,
+  maxChars = 6000
+): { text: string; truncated: boolean } {
   const trimmed = text.trim();
-  if (trimmed.length <= 6000) return { text: trimmed, truncated: false };
-  const head = trimmed.slice(0, 3000);
-  const midStart = Math.max(3000, Math.floor((trimmed.length - 1500) / 2));
-  const mid = trimmed.slice(midStart, midStart + 1500);
-  const tail = trimmed.slice(-1500);
+  const limit = Math.max(1000, Math.floor(maxChars));
+  if (trimmed.length <= limit) return { text: trimmed, truncated: false };
+  const headLen = Math.floor(limit * 0.5);
+  const midLen = Math.floor(limit * 0.25);
+  const tailLen = limit - headLen - midLen;
+  const head = trimmed.slice(0, headLen);
+  const midStart = Math.max(headLen, Math.floor((trimmed.length - midLen) / 2));
+  const mid = trimmed.slice(midStart, midStart + midLen);
+  const tail = trimmed.slice(-tailLen);
   return {
     text: `${head}\n\n[...中段截取...]\n\n${mid}\n\n[...后段截取...]\n\n${tail}`,
     truncated: true,
@@ -672,8 +679,15 @@ export function truncateContentForModel(text: string): { text: string; truncated
  * 字数与阅读时长。绝不传点赞 / 收藏 / 转发 / 浏览 / 评论 / 互动比值，也不传作者，
  * 保证冷启动公平：同一篇文章刚发布与爆款老文得到同样的评分输入。
  */
-export function buildModelUserPayload(input: { title: string; content: string }): Record<string, unknown> {
-  const { text, truncated } = truncateContentForModel(input.content);
+export function buildModelUserPayload(input: {
+  title: string;
+  content: string;
+  maxContentChars?: number;
+}): Record<string, unknown> {
+  const { text, truncated } = truncateContentForModel(
+    input.content,
+    input.maxContentChars ?? 6000
+  );
   const charLen = input.content.trim().length;
   return {
     title: input.title,
